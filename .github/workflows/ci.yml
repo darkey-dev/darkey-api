@@ -22,3 +22,30 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: darkey_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DARKEY_CORE_TOKEN: ${{ secrets.DARKEY_CORE_TOKEN }}
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      # tests/api.rs and tests/db.rs switch to Postgres when this is set.
+      DARKEY_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/darkey_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - if: env.DARKEY_CORE_TOKEN != ''
+        run: git config --global url."https://x-access-token:${DARKEY_CORE_TOKEN}@github.com/".insteadOf "https://github.com/"
+      - run: cargo test

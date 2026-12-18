@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
@@ -21,6 +21,8 @@ pub enum ApiError {
     BadRequest(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("too many attempts, retry later")]
+    TooManyAttempts { retry_after_secs: u64 },
     #[error("internal error")]
     Internal(String),
 }
@@ -35,6 +37,15 @@ impl IntoResponse for ApiError {
             ApiError::AlreadyInitialized | ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::NotInitialized => StatusCode::PRECONDITION_FAILED,
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            ApiError::TooManyAttempts { retry_after_secs } => {
+                let secs = *retry_after_secs;
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::RETRY_AFTER, secs.to_string())],
+                    Json(json!({ "error": self.to_string(), "retry_after": secs })),
+                )
+                    .into_response();
+            }
             ApiError::Internal(detail) => {
                 tracing::error!(%detail, "internal error");
                 StatusCode::INTERNAL_SERVER_ERROR

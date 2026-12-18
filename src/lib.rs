@@ -1,26 +1,32 @@
 //! Darkey API: stores secrets encrypted with `darkey-core` and serves them over HTTPS only.
 
 pub mod auth;
+pub mod db;
 pub mod error;
+pub mod ratelimit;
 pub mod routes;
 pub mod state;
 pub mod tls;
 pub mod util;
 
-use std::path::Path;
-use std::str::FromStr;
-
 use axum::Router;
+use axum::http::header;
 use axum::routing::{delete, get, post, put};
-use sqlx::SqlitePool;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
+pub use db::{Db, connect_db, open_db};
 pub use state::AppState;
+
+/// The OpenAPI 3.1 description of this API, also served at `GET /v1/openapi.yaml`.
+pub const OPENAPI_YAML: &str = include_str!("../openapi.yaml");
 
 pub fn router(state: AppState) -> Router {
     use routes::{agents, audit, projects, vault};
     Router::new()
         .route("/v1/health", get(|| async { "ok" }))
+        .route(
+            "/v1/openapi.yaml",
+            get(|| async { ([(header::CONTENT_TYPE, "application/yaml")], OPENAPI_YAML) }),
+        )
         .route("/v1/vault", get(vault::status))
         .route("/v1/vault/init", post(vault::init))
         .route("/v1/vault/unlock", post(vault::unlock))
@@ -41,14 +47,4 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/agent/resolve", post(agents::resolve))
         .route("/v1/audit", get(audit::list))
         .with_state(state)
-}
-
-pub async fn open_db(path: &Path) -> Result<SqlitePool, sqlx::Error> {
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .foreign_keys(true);
-    let pool = SqlitePoolOptions::new().connect_with(opts).await?;
-    sqlx::migrate!("./migrations").run(&pool).await?;
-    Ok(pool)
 }

@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sqlx::SqlitePool;
+use crate::db::Db;
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -11,7 +11,7 @@ pub fn now() -> i64 {
 
 /// Records an access attempt. Never receives a secret value.
 pub async fn audit(
-    db: &SqlitePool,
+    db: &Db,
     actor: &str,
     action: &str,
     project_id: Option<&str>,
@@ -19,7 +19,7 @@ pub async fn audit(
     allowed: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO audit (at, actor, action, project_id, secret_name, allowed) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO audit (at, actor, action, project_id, secret_name, allowed) VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(now())
     .bind(actor)

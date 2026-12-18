@@ -17,7 +17,7 @@ fn default_limit() -> i64 {
     100
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize)]
 pub struct AuditEntry {
     id: i64,
     at: i64,
@@ -28,18 +28,44 @@ pub struct AuditEntry {
     allowed: bool,
 }
 
+type AuditRow = (
+    i64,
+    i64,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    i64,
+);
+
 pub async fn list(
     _: Owner,
     State(state): State<AppState>,
     Query(q): Query<AuditQuery>,
 ) -> ApiResult<Json<Vec<AuditEntry>>> {
-    let rows: Vec<AuditEntry> = sqlx::query_as(
-        "SELECT id, at, actor, action, project_id, secret_name, allowed FROM audit
-         WHERE id < ? ORDER BY id DESC LIMIT ?",
+    // `allowed` is BOOLEAN on Postgres and INTEGER on SQLite; the CASE yields an integer on both.
+    let rows: Vec<AuditRow> = sqlx::query_as(
+        "SELECT id, at, actor, action, project_id, secret_name,
+                CASE WHEN allowed THEN 1 ELSE 0 END AS allowed
+         FROM audit WHERE id < $1 ORDER BY id DESC LIMIT $2",
     )
     .bind(q.before_id.unwrap_or(i64::MAX))
     .bind(q.limit.clamp(1, 1000))
     .fetch_all(&state.db)
     .await?;
-    Ok(Json(rows))
+    Ok(Json(
+        rows.into_iter()
+            .map(
+                |(id, at, actor, action, project_id, secret_name, allowed)| AuditEntry {
+                    id,
+                    at,
+                    actor,
+                    action,
+                    project_id,
+                    secret_name,
+                    allowed: allowed != 0,
+                },
+            )
+            .collect(),
+    ))
 }
