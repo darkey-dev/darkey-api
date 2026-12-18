@@ -1,7 +1,10 @@
+use std::net::SocketAddr;
+
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use darkey_api::{AppState, open_db, router};
+use axum::extract::ConnectInfo;
+use axum::http::{HeaderMap, Request, StatusCode};
+use darkey_api::{AppState, connect_db, open_db, router};
 use darkey_core::KdfParams;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -12,10 +15,31 @@ struct Api {
     _dir: tempfile::TempDir,
 }
 
+/// With `DARKEY_TEST_POSTGRES_URL` set, every test runs against Postgres, each in a fresh schema.
+async fn test_db(dir: &std::path::Path) -> darkey_api::Db {
+    let Some(url) = std::env::var("DARKEY_TEST_POSTGRES_URL")
+        .ok()
+        .filter(|u| !u.is_empty())
+    else {
+        return open_db(&dir.join("t.db")).await.unwrap();
+    };
+    use sqlx::Connection;
+    let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
+    let mut admin = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    connect_db(&format!("{url}{sep}options[search_path]={schema}"))
+        .await
+        .unwrap()
+}
+
 impl Api {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let db = open_db(&dir.path().join("t.db")).await.unwrap();
+        let db = test_db(dir.path()).await;
         let app = router(AppState::new(db, KdfParams::INSECURE_FOR_TESTS));
         Self { app, _dir: dir }
     }
@@ -27,12 +51,27 @@ impl Api {
         token: Option<&str>,
         body: Value,
     ) -> (StatusCode, Value) {
+        let (status, _, body) = self.call_from(None, method, uri, token, body).await;
+        (status, body)
+    }
+
+    async fn call_from(
+        &self,
+        peer: Option<&str>,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, HeaderMap, Value) {
         let mut req = Request::builder()
             .method(method)
             .uri(uri)
             .header("content-type", "application/json");
         if let Some(t) = token {
             req = req.header("authorization", format!("Bearer {t}"));
+        }
+        if let Some(p) = peer {
+            req = req.extension(ConnectInfo(p.parse::<SocketAddr>().unwrap()));
         }
         let body = if body.is_null() {
             Body::empty()
@@ -46,9 +85,11 @@ impl Api {
             .await
             .unwrap();
         let status = res.status();
+        let headers = res.headers().clone();
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         (
             status,
+            headers,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
     }
@@ -333,4 +374,115 @@ async fn input_validation() {
         )
         .await;
     assert_eq!(s, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn unlock_attempts_are_rate_limited_per_client() {
+    let (api, owner, _, _) = setup().await;
+    api.call("POST", "/v1/vault/lock", Some(&owner), Value::Null)
+        .await;
+    let attacker = Some("203.0.113.7:4000");
+    let wrong = json!({ "password": "wrong password!" });
+    for _ in 0..6 {
+        let (s, _, _) = api
+            .call_from(attacker, "POST", "/v1/vault/unlock", None, wrong.clone())
+            .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    let (s, h, body) = api
+        .call_from(attacker, "POST", "/v1/vault/unlock", None, wrong.clone())
+        .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    let retry: u64 = h["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!(retry >= 1);
+    assert_eq!(body["retry_after"], retry);
+
+    let (s, _, _) = api
+        .call_from(
+            attacker,
+            "POST",
+            "/v1/vault/unlock",
+            None,
+            json!({ "password": PW }),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::TOO_MANY_REQUESTS,
+        "blocked even with the right password"
+    );
+
+    let (s, _, u) = api
+        .call_from(
+            Some("198.51.100.1:5000"),
+            "POST",
+            "/v1/vault/unlock",
+            None,
+            json!({ "password": PW }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "other clients are not blocked");
+
+    let (_, log) = api
+        .call("GET", "/v1/audit", u["token"].as_str(), Value::Null)
+        .await;
+    let failed = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "vault.unlock.password" && e["allowed"] == false)
+        .count();
+    assert_eq!(
+        failed, 6,
+        "failures are audited, throttled requests are not"
+    );
+}
+
+#[tokio::test]
+async fn init_attempts_are_rate_limited() {
+    let api = Api::new().await;
+    let peer = Some("[2001:db8::1]:4000");
+    for _ in 0..6 {
+        let (s, _, _) = api
+            .call_from(
+                peer,
+                "POST",
+                "/v1/vault/init",
+                None,
+                json!({ "password": "short" }),
+            )
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+    // Same /64, different address.
+    let (s, h, _) = api
+        .call_from(
+            Some("[2001:db8::2]:4000"),
+            "POST",
+            "/v1/vault/init",
+            None,
+            json!({ "password": PW }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert!(h.contains_key("retry-after"));
+}
+
+#[tokio::test]
+async fn openapi_is_served() {
+    let api = Api::new().await;
+    let res = api
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/v1/openapi.yaml")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["content-type"], "application/yaml");
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(bytes, darkey_api::OPENAPI_YAML.as_bytes());
 }

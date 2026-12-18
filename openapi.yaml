@@ -1,0 +1,676 @@
+openapi: 3.1.0
+info:
+  title: Darkey API
+  version: 0.1.0
+  summary: Stores secrets for AI agents so that agents never see them.
+  description: |
+    HTTPS only (TLS 1.3, X25519MLKEM768 preferred). All bodies are JSON unless noted.
+
+    The vault starts locked: after a restart, call `/v1/vault/unlock` before any route that
+    needs a project key (those answer `423 Locked` otherwise).
+
+    Errors are `{"error": "<message>"}`. Bodies that are not valid JSON for the route are
+    rejected by the framework before the handler runs, with a plain-text body: `400` (malformed
+    JSON), `415` (missing `Content-Type: application/json`) or `422` (wrong fields or types).
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: https://127.0.0.1:7700
+    description: Local mode (self-signed certificate, pin its SHA-256 fingerprint)
+
+tags:
+  - name: vault
+  - name: projects
+  - name: secrets
+  - name: agents
+  - name: audit
+  - name: meta
+
+components:
+  securitySchemes:
+    owner:
+      type: http
+      scheme: bearer
+      description: |
+        Owner session token, `dk_owner_` followed by 43 base64url characters. Returned by
+        `/v1/vault/init` and `/v1/vault/unlock`, valid 12 hours, kept in memory only: a restart
+        or `/v1/vault/lock` ends every session.
+    agent:
+      type: http
+      scheme: bearer
+      description: |
+        Agent token, `dk_agent_` followed by 43 base64url characters. Returned once by
+        `POST /v1/agents`; only its SHA-256 is stored. Limited to the agent's projects, may expire,
+        revocable. Owner routes refuse it with `401`.
+
+  parameters:
+    ProjectId:
+      name: id
+      in: path
+      required: true
+      description: Project id (UUID).
+      schema: { type: string }
+    SecretName:
+      name: name
+      in: path
+      required: true
+      description: Secret name, used as an environment variable name.
+      schema: { $ref: '#/components/schemas/SecretName' }
+    AgentId:
+      name: id
+      in: path
+      required: true
+      description: Agent id (UUID).
+      schema: { type: string }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+    RateLimited:
+      type: object
+      required: [error, retry_after]
+      properties:
+        error: { type: string, const: 'too many attempts, retry later' }
+        retry_after:
+          type: integer
+          minimum: 1
+          description: Seconds to wait, same as the `Retry-After` header.
+    Timestamp:
+      type: integer
+      format: int64
+      description: Unix time in seconds.
+    SecretName:
+      type: string
+      pattern: '^[A-Z_][A-Z0-9_]*$'
+      maxLength: 128
+    Password:
+      type: string
+      minLength: 12
+      description: At least 12 characters (Unicode scalar values).
+    VaultStatus:
+      type: object
+      required: [initialized, unlocked]
+      properties:
+        initialized: { type: boolean }
+        unlocked: { type: boolean }
+    InitRequest:
+      type: object
+      required: [password]
+      properties:
+        password: { $ref: '#/components/schemas/Password' }
+    InitResponse:
+      type: object
+      required: [recovery_phrase, token]
+      properties:
+        recovery_phrase:
+          type: string
+          description: 13 words (BIP39 + a Darkey version/checksum word). Shown once, never stored.
+        token: { type: string, description: Owner session token. }
+    UnlockRequest:
+      description: Exactly one of the two fields.
+      oneOf:
+        - type: object
+          required: [password]
+          additionalProperties: false
+          properties:
+            password: { type: string }
+        - type: object
+          required: [recovery_phrase]
+          additionalProperties: false
+          properties:
+            recovery_phrase:
+              type: string
+              description: Case and repeated spaces are ignored.
+    TokenResponse:
+      type: object
+      required: [token]
+      properties:
+        token: { type: string, description: Owner session token. }
+    ChangePasswordRequest:
+      type: object
+      required: [new_password]
+      properties:
+        new_password: { $ref: '#/components/schemas/Password' }
+    Project:
+      type: object
+      required: [id, name, created_at, rotated_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        rotated_at:
+          oneOf:
+            - { $ref: '#/components/schemas/Timestamp' }
+            - { type: 'null' }
+    CreateProject:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: Trimmed; unique.
+    SecretMeta:
+      type: object
+      required: [name, created_at, updated_at]
+      properties:
+        name: { $ref: '#/components/schemas/SecretName' }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        updated_at: { $ref: '#/components/schemas/Timestamp' }
+    PutSecret:
+      type: object
+      required: [value]
+      properties:
+        value: { type: string }
+    SecretValue:
+      type: object
+      required: [name, value]
+      properties:
+        name: { $ref: '#/components/schemas/SecretName' }
+        value: { type: string }
+    CreateAgent:
+      type: object
+      required: [name, projects]
+      properties:
+        name: { type: string, minLength: 1 }
+        projects:
+          type: array
+          minItems: 1
+          items: { type: string, description: Project id. }
+        ttl_secs:
+          type: [integer, 'null']
+          format: int64
+          minimum: 1
+          description: Lifetime in seconds. Absent or null means no expiry.
+    CreatedAgent:
+      type: object
+      required: [id, token, expires_at]
+      properties:
+        id: { type: string }
+        token: { type: string, description: Agent token. Shown once. }
+        expires_at:
+          oneOf:
+            - { $ref: '#/components/schemas/Timestamp' }
+            - { type: 'null' }
+    AgentInfo:
+      type: object
+      required: [id, name, projects, created_at, expires_at, revoked_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        projects:
+          type: array
+          items: { type: string }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        expires_at:
+          oneOf:
+            - { $ref: '#/components/schemas/Timestamp' }
+            - { type: 'null' }
+        revoked_at:
+          oneOf:
+            - { $ref: '#/components/schemas/Timestamp' }
+            - { type: 'null' }
+    ResolveRequest:
+      type: object
+      required: [project]
+      properties:
+        project: { type: string, description: Project id. }
+        names:
+          type: array
+          items: { $ref: '#/components/schemas/SecretName' }
+          description: Only these secrets. Absent or empty means every secret of the project.
+    ResolveResponse:
+      type: object
+      required: [secrets]
+      properties:
+        secrets:
+          type: object
+          additionalProperties: { type: string }
+          description: Name to value. Names that do not exist are left out.
+    AuditEntry:
+      type: object
+      required: [id, at, actor, action, project_id, secret_name, allowed]
+      properties:
+        id: { type: integer, format: int64 }
+        at: { $ref: '#/components/schemas/Timestamp' }
+        actor:
+          type: string
+          description: '`owner` or `agent:<agent id>`.'
+        action:
+          type: string
+          description: |
+            For example `vault.init`, `vault.unlock.password`, `vault.unlock.recovery`,
+            `vault.lock`, `vault.change_password`, `project.create`, `project.delete`,
+            `project.rotate`, `secret.put`, `secret.reveal`, `secret.delete`, `secret.resolve`,
+            `agent.create`, `agent.revoke`.
+        project_id: { type: [string, 'null'] }
+        secret_name: { type: [string, 'null'] }
+        allowed: { type: boolean }
+
+  responses:
+    Empty:
+      description: Done. Empty body.
+    BadRequest:
+      description: Invalid input.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: Missing, unknown, expired or revoked token, or a token of the wrong kind.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: The agent has no access to this project.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: No such resource.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: Already exists.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotInitialized:
+      description: The vault has not been initialized yet.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Locked:
+      description: The vault is locked; unlock it first.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    TooManyAttempts:
+      description: |
+        Too many failed attempts from this client, or from all clients together. Every attempt
+        counts until it succeeds; after 5 failures per client (20 overall) each new failure doubles
+        the wait, up to 15 minutes per client and 1 minute overall. Throttled requests are not
+        counted, and a success clears the client's count.
+      headers:
+        Retry-After:
+          description: Seconds to wait.
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RateLimited' }
+    Internal:
+      description: Internal error. Details are logged server side only.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+paths:
+  /v1/health:
+    get:
+      tags: [meta]
+      operationId: health
+      security: []
+      responses:
+        '200':
+          description: The server is up.
+          content:
+            text/plain:
+              schema: { type: string, const: ok }
+
+  /v1/openapi.yaml:
+    get:
+      tags: [meta]
+      operationId: openapi
+      summary: This document.
+      security: []
+      responses:
+        '200':
+          description: OpenAPI 3.1 description.
+          content:
+            application/yaml:
+              schema: { type: string }
+
+  /v1/vault:
+    get:
+      tags: [vault]
+      operationId: vaultStatus
+      security: []
+      responses:
+        '200':
+          description: Vault state.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VaultStatus' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/vault/init:
+    post:
+      tags: [vault]
+      operationId: vaultInit
+      summary: Create the vault.
+      description: |
+        Returns the recovery phrase (shown once) and an owner session token. Rate limited
+        together with `/v1/vault/unlock`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InitRequest' }
+      responses:
+        '200':
+          description: Vault created and unlocked.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InitResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyAttempts' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/vault/unlock:
+    post:
+      tags: [vault]
+      operationId: vaultUnlock
+      summary: Unlock with the password or the recovery phrase.
+      description: Every attempt is written to the audit log, failed ones included.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UnlockRequest' }
+      responses:
+        '200':
+          description: Unlocked. The token is valid 12 hours.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenResponse' }
+        '400':
+          description: Malformed recovery phrase (unknown word or bad checksum).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          description: Wrong password or recovery phrase.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '412': { $ref: '#/components/responses/NotInitialized' }
+        '429': { $ref: '#/components/responses/TooManyAttempts' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/vault/lock:
+    post:
+      tags: [vault]
+      operationId: vaultLock
+      summary: Forget the master key and end every owner session.
+      security: [{ owner: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Empty' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/vault/password:
+    put:
+      tags: [vault]
+      operationId: vaultChangePassword
+      summary: Change the master password. Only the master key is re-encrypted.
+      security: [{ owner: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChangePasswordRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/Empty' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '412': { $ref: '#/components/responses/NotInitialized' }
+        '423': { $ref: '#/components/responses/Locked' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/projects:
+    get:
+      tags: [projects]
+      operationId: listProjects
+      summary: Projects, sorted by name.
+      security: [{ owner: [] }]
+      responses:
+        '200':
+          description: Projects.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Project' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/Internal' }
+    post:
+      tags: [projects]
+      operationId: createProject
+      security: [{ owner: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateProject' }
+      responses:
+        '200':
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Project' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '423': { $ref: '#/components/responses/Locked' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/projects/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    delete:
+      tags: [projects]
+      operationId: deleteProject
+      summary: Delete the project and its secrets.
+      security: [{ owner: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Empty' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/projects/{id}/rotate:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    post:
+      tags: [projects]
+      operationId: rotateProjectKey
+      summary: New project key; every secret of the project is re-encrypted in one transaction.
+      security: [{ owner: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Empty' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '423': { $ref: '#/components/responses/Locked' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/projects/{id}/secrets:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [secrets]
+      operationId: listSecrets
+      summary: Secret names and dates, never values. Empty for an unknown project.
+      security: [{ owner: [] }]
+      responses:
+        '200':
+          description: Secrets, sorted by name.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/SecretMeta' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/projects/{id}/secrets/{name}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/SecretName'
+    get:
+      tags: [secrets]
+      operationId: revealSecret
+      summary: Read a value back. Owner only; audited as `secret.reveal`.
+      security: [{ owner: [] }]
+      responses:
+        '200':
+          description: The value.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SecretValue' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '423': { $ref: '#/components/responses/Locked' }
+        '500': { $ref: '#/components/responses/Internal' }
+    put:
+      tags: [secrets]
+      operationId: putSecret
+      summary: Create or replace a secret.
+      security: [{ owner: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PutSecret' }
+      responses:
+        '200': { $ref: '#/components/responses/Empty' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '423': { $ref: '#/components/responses/Locked' }
+        '500': { $ref: '#/components/responses/Internal' }
+    delete:
+      tags: [secrets]
+      operationId: deleteSecret
+      security: [{ owner: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Empty' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/agents:
+    get:
+      tags: [agents]
+      operationId: listAgents
+      summary: Agents, revoked ones included, oldest first.
+      security: [{ owner: [] }]
+      responses:
+        '200':
+          description: Agents.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/AgentInfo' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/Internal' }
+    post:
+      tags: [agents]
+      operationId: createAgent
+      summary: Create an agent token. The token is returned once.
+      security: [{ owner: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateAgent' }
+      responses:
+        '200':
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreatedAgent' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/agents/{id}:
+    parameters:
+      - $ref: '#/components/parameters/AgentId'
+    delete:
+      tags: [agents]
+      operationId: revokeAgent
+      summary: Revoke. The agent stays listed with `revoked_at`.
+      security: [{ owner: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Empty' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404':
+          description: Unknown or already revoked agent.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/agent/resolve:
+    post:
+      tags: [agents]
+      operationId: resolveSecrets
+      summary: Secrets of one project, for the Darkey CLI acting for an agent.
+      description: |
+        Used by `darkey run`, the injection proxy and the MCP server to inject values into a
+        child process or an outgoing request. The agent process itself should never hold the agent
+        token. Each returned secret, and each refused request, is audited as `secret.resolve`.
+      security: [{ agent: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResolveRequest' }
+      responses:
+        '200':
+          description: Values.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResolveResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '423': { $ref: '#/components/responses/Locked' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/audit:
+    get:
+      tags: [audit]
+      operationId: listAudit
+      summary: Audit log, newest first. Never contains secret values.
+      security: [{ owner: [] }]
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
+          description: Clamped to 1..1000.
+        - name: before_id
+          in: query
+          schema: { type: integer, format: int64 }
+          description: Only entries with a smaller id, to page backwards.
+      responses:
+        '200':
+          description: Entries.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/AuditEntry' }
+        '400':
+          description: Query string is not valid (plain-text body).
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/Internal' }

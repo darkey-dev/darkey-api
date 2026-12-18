@@ -82,7 +82,7 @@ pub async fn create(
 
     let mut tx = state.db.begin().await?;
     sqlx::query(
-        "INSERT INTO agents (id, name, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO agents (id, name, token_hash, created_at, expires_at) VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(&id)
     .bind(req.name.trim())
@@ -92,14 +92,14 @@ pub async fn create(
     .execute(&mut *tx)
     .await?;
     for project in &req.projects {
-        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM projects WHERE id = ?")
+        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM projects WHERE id = $1")
             .bind(project)
             .fetch_optional(&mut *tx)
             .await?;
         if exists.is_none() {
             return Err(ApiError::BadRequest(format!("unknown project {project}")));
         }
-        sqlx::query("INSERT OR IGNORE INTO agent_projects (agent_id, project_id) VALUES (?, ?)")
+        sqlx::query("INSERT INTO agent_projects (agent_id, project_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
             .bind(&id)
             .bind(project)
             .execute(&mut *tx)
@@ -130,7 +130,7 @@ pub async fn list(_: Owner, State(state): State<AppState>) -> ApiResult<Json<Vec
     } in rows
     {
         let projects: Vec<(String,)> =
-            sqlx::query_as("SELECT project_id FROM agent_projects WHERE agent_id = ?")
+            sqlx::query_as("SELECT project_id FROM agent_projects WHERE agent_id = $1")
                 .bind(&id)
                 .fetch_all(&state.db)
                 .await?;
@@ -151,11 +151,12 @@ pub async fn revoke(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<()> {
-    let done = sqlx::query("UPDATE agents SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
-        .bind(now())
-        .bind(&id)
-        .execute(&state.db)
-        .await?;
+    let done =
+        sqlx::query("UPDATE agents SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL")
+            .bind(now())
+            .bind(&id)
+            .execute(&state.db)
+            .await?;
     if done.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
@@ -186,7 +187,7 @@ pub async fn resolve(
     }
     let key = project_key(&state, &req.project).await?;
     let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT name, sealed FROM secrets WHERE project_id = ?")
+        sqlx::query_as("SELECT name, sealed FROM secrets WHERE project_id = $1")
             .bind(&req.project)
             .fetch_all(&state.db)
             .await?;

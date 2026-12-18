@@ -1,8 +1,10 @@
 //! Bearer tokens. Owner sessions live in memory; agent tokens are stored as SHA-256 hashes.
 
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
-use axum::extract::FromRequestParts;
+use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -41,6 +43,23 @@ fn bearer(parts: &Parts) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
+/// Peer address, when the server was started with
+/// `into_make_service_with_connect_info::<SocketAddr>()`. Proxy headers are not trusted.
+pub struct ClientIp(pub Option<IpAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        Ok(ClientIp(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| addr.ip()),
+        ))
+    }
+}
+
 /// The vault owner, authenticated by a session token from `/v1/vault/unlock`.
 pub struct Owner;
 
@@ -76,7 +95,7 @@ impl FromRequestParts<AppState> for Agent {
             .filter(|t| t.starts_with(AGENT_PREFIX))
             .ok_or(ApiError::Unauthorized)?;
         let row: Option<(String, Option<i64>, Option<i64>)> =
-            sqlx::query_as("SELECT id, expires_at, revoked_at FROM agents WHERE token_hash = ?")
+            sqlx::query_as("SELECT id, expires_at, revoked_at FROM agents WHERE token_hash = $1")
                 .bind(hash_hex(token))
                 .fetch_optional(&state.db)
                 .await?;
@@ -85,7 +104,7 @@ impl FromRequestParts<AppState> for Agent {
             return Err(ApiError::Unauthorized);
         }
         let projects: Vec<(String,)> =
-            sqlx::query_as("SELECT project_id FROM agent_projects WHERE agent_id = ?")
+            sqlx::query_as("SELECT project_id FROM agent_projects WHERE agent_id = $1")
                 .bind(&id)
                 .fetch_all(&state.db)
                 .await?;

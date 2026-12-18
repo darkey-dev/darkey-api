@@ -40,7 +40,7 @@ pub struct SecretValue {
 }
 
 pub(crate) async fn project_key(state: &AppState, project_id: &str) -> ApiResult<ProjectKey> {
-    let row: Option<(String,)> = sqlx::query_as("SELECT wrapped_key FROM projects WHERE id = ?")
+    let row: Option<(String,)> = sqlx::query_as("SELECT wrapped_key FROM projects WHERE id = $1")
         .bind(project_id)
         .fetch_optional(&state.db)
         .await?;
@@ -85,7 +85,7 @@ pub async fn create(
         vault.new_project_key(&id)?.1
     };
     let created_at = now();
-    sqlx::query("INSERT INTO projects (id, name, wrapped_key, created_at) VALUES (?, ?, ?, ?)")
+    sqlx::query("INSERT INTO projects (id, name, wrapped_key, created_at) VALUES ($1, $2, $3, $4)")
         .bind(&id)
         .bind(name)
         .bind(serde_json::to_string(&wrapped)?)
@@ -112,7 +112,7 @@ pub async fn delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<()> {
-    let done = sqlx::query("DELETE FROM projects WHERE id = ?")
+    let done = sqlx::query("DELETE FROM projects WHERE id = $1")
         .bind(&id)
         .execute(&state.db)
         .await?;
@@ -137,20 +137,20 @@ pub async fn rotate(
     };
     let mut tx = state.db.begin().await?;
     let secrets: Vec<(String, String)> =
-        sqlx::query_as("SELECT name, sealed FROM secrets WHERE project_id = ?")
+        sqlx::query_as("SELECT name, sealed FROM secrets WHERE project_id = $1")
             .bind(&id)
             .fetch_all(&mut *tx)
             .await?;
     for (name, sealed) in secrets {
         let value = old.decrypt_secret(&name, &serde_json::from_str(&sealed)?)?;
-        sqlx::query("UPDATE secrets SET sealed = ? WHERE project_id = ? AND name = ?")
+        sqlx::query("UPDATE secrets SET sealed = $1 WHERE project_id = $2 AND name = $3")
             .bind(serde_json::to_string(&new.encrypt_secret(&name, &value)?)?)
             .bind(&id)
             .bind(&name)
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query("UPDATE projects SET wrapped_key = ?, rotated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE projects SET wrapped_key = $1, rotated_at = $2 WHERE id = $3")
         .bind(serde_json::to_string(&wrapped)?)
         .bind(now())
         .bind(&id)
@@ -167,7 +167,7 @@ pub async fn list_secrets(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<SecretMeta>>> {
     let rows: Vec<(String, i64, i64)> = sqlx::query_as(
-        "SELECT name, created_at, updated_at FROM secrets WHERE project_id = ? ORDER BY name",
+        "SELECT name, created_at, updated_at FROM secrets WHERE project_id = $1 ORDER BY name",
     )
     .bind(&id)
     .fetch_all(&state.db)
@@ -198,7 +198,7 @@ pub async fn put_secret(
     let sealed = serde_json::to_string(&key.encrypt_secret(&name, &req.value)?)?;
     let t = now();
     sqlx::query(
-        "INSERT INTO secrets (project_id, name, sealed, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
+        "INSERT INTO secrets (project_id, name, sealed, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (project_id, name) DO UPDATE SET sealed = excluded.sealed, updated_at = excluded.updated_at",
     )
     .bind(&id)
@@ -227,7 +227,7 @@ pub async fn get_secret(
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult<Json<SecretValue>> {
     let row: Option<(String,)> =
-        sqlx::query_as("SELECT sealed FROM secrets WHERE project_id = ? AND name = ?")
+        sqlx::query_as("SELECT sealed FROM secrets WHERE project_id = $1 AND name = $2")
             .bind(&id)
             .bind(&name)
             .fetch_optional(&state.db)
@@ -256,7 +256,7 @@ pub async fn delete_secret(
     State(state): State<AppState>,
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult<()> {
-    let done = sqlx::query("DELETE FROM secrets WHERE project_id = ? AND name = ?")
+    let done = sqlx::query("DELETE FROM secrets WHERE project_id = $1 AND name = $2")
         .bind(&id)
         .bind(&name)
         .execute(&state.db)

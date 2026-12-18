@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::time::Instant;
 
 use axum::Json;
@@ -5,7 +6,7 @@ use axum::extract::State;
 use darkey_core::{NewVault, Vault, VaultHeader};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{OWNER_PREFIX, Owner, hash_token, new_token};
+use crate::auth::{ClientIp, OWNER_PREFIX, Owner, hash_token, new_token};
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, OWNER_SESSION_TTL};
 use crate::util::audit;
@@ -73,10 +74,21 @@ pub async fn status(State(state): State<AppState>) -> ApiResult<Json<StatusRespo
     }))
 }
 
+fn begin_attempt(state: &AppState, ip: Option<IpAddr>) -> ApiResult<()> {
+    state
+        .auth_limiter
+        .begin(ip)
+        .map_err(|wait| ApiError::TooManyAttempts {
+            retry_after_secs: wait.as_secs() + u64::from(wait.subsec_nanos() > 0),
+        })
+}
+
 pub async fn init(
+    ClientIp(ip): ClientIp,
     State(state): State<AppState>,
     Json(req): Json<InitRequest>,
 ) -> ApiResult<Json<InitResponse>> {
+    begin_attempt(&state, ip)?;
     if req.password.chars().count() < MIN_PASSWORD_LEN {
         return Err(ApiError::BadRequest(format!(
             "password must be at least {MIN_PASSWORD_LEN} characters"
@@ -95,13 +107,15 @@ pub async fn init(
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))??;
 
-    let inserted = sqlx::query("INSERT OR IGNORE INTO vault (id, header) VALUES (1, ?)")
-        .bind(serde_json::to_string(&header)?)
-        .execute(&state.db)
-        .await?;
+    let inserted =
+        sqlx::query("INSERT INTO vault (id, header) VALUES (1, $1) ON CONFLICT DO NOTHING")
+            .bind(serde_json::to_string(&header)?)
+            .execute(&state.db)
+            .await?;
     if inserted.rows_affected() == 0 {
         return Err(ApiError::AlreadyInitialized);
     }
+    state.auth_limiter.succeeded(ip);
     audit(&state.db, "owner", "vault.init", None, None, true).await?;
     Ok(Json(InitResponse {
         recovery_phrase: recovery_phrase.as_str().to_owned(),
@@ -110,9 +124,11 @@ pub async fn init(
 }
 
 pub async fn unlock(
+    ClientIp(ip): ClientIp,
     State(state): State<AppState>,
     Json(req): Json<UnlockRequest>,
 ) -> ApiResult<Json<UnlockResponse>> {
+    begin_attempt(&state, ip)?;
     let header = load_header(&state).await?.ok_or(ApiError::NotInitialized)?;
     let (via, result) = tokio::task::spawn_blocking(move || match req {
         UnlockRequest::Password(p) => ("password", header.unlock_with_password(&p)),
@@ -123,6 +139,7 @@ pub async fn unlock(
     let action = format!("vault.unlock.{via}");
     match result {
         Ok(vault) => {
+            state.auth_limiter.succeeded(ip);
             audit(&state.db, "owner", &action, None, None, true).await?;
             Ok(Json(UnlockResponse {
                 token: open_session(&state, vault).await?,
@@ -156,7 +173,7 @@ pub async fn change_password(
     let guard = state.vault.read().await;
     let vault = guard.as_ref().ok_or(ApiError::Locked)?;
     header.change_password(vault, &req.new_password)?;
-    sqlx::query("UPDATE vault SET header = ? WHERE id = 1")
+    sqlx::query("UPDATE vault SET header = $1 WHERE id = 1")
         .bind(serde_json::to_string(&header)?)
         .execute(&state.db)
         .await?;
