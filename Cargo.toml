@@ -4,8 +4,25 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+darkey-core = { git = "https://github.com/darkey-dev/darkey-core", branch = "main" }
 axum = "0.8.9"
 axum-server = { version = "0.9.2", features = ["tls-rustls"] }
+base64 = "0.23.1"
+getrandom = "0.4.4"
+rcgen = "0.14.12"
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std", "logging"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
+thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["full"] }
 tracing = "0.1.45"
 tracing-subscriber = "0.3.24"
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tempfile = "3.27.0"
+tokio-rustls = "0.26.6"
+tower = { version = "0.5.3", features = ["util"] }
