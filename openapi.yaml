@@ -102,6 +102,28 @@ components:
       required: [password]
       properties:
         password: { $ref: '#/components/schemas/Password' }
+        username: { $ref: '#/components/schemas/Username' }
+    Username:
+      type: string
+      description: |
+        Display name of the owner: 2 to 32 letters, digits, `.`, `_` or `-`, starting with a
+        letter or a digit. Surrounding spaces are trimmed.
+      minLength: 2
+      maxLength: 32
+    OwnerRequest:
+      type: object
+      required: [username]
+      properties:
+        username: { $ref: '#/components/schemas/Username' }
+    OwnerResponse:
+      type: object
+      required: [username]
+      properties:
+        username:
+          oneOf:
+            - { $ref: '#/components/schemas/Username' }
+            - { type: 'null' }
+          description: '`null` for a vault created without one.'
     InitResponse:
       type: object
       required: [recovery_phrase, token]
@@ -245,7 +267,7 @@ components:
           type: string
           description: |
             For example `vault.init`, `vault.unlock.password`, `vault.unlock.recovery`,
-            `vault.lock`, `vault.change_password`, `project.create`, `project.delete`,
+            `vault.lock`, `vault.change_password`, `vault.set_username`, `project.create`, `project.delete`,
             `project.rotate`, `secret.put`, `secret.reveal`, `secret.delete`, `secret.resolve`,
             `agent.create`, `agent.revoke`.
         project_id: { type: [string, 'null'] }
@@ -433,6 +455,44 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '412': { $ref: '#/components/responses/NotInitialized' }
         '423': { $ref: '#/components/responses/Locked' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/vault/owner:
+    get:
+      tags: [vault]
+      operationId: vaultOwner
+      summary: The owner's profile.
+      description: Behind the owner token, so a server reachable from the internet does not reveal it.
+      security: [{ owner: [] }]
+      responses:
+        '200':
+          description: Owner profile.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OwnerResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '412': { $ref: '#/components/responses/NotInitialized' }
+        '500': { $ref: '#/components/responses/Internal' }
+    put:
+      tags: [vault]
+      operationId: vaultSetOwner
+      summary: Set or change the owner's username.
+      description: Written to the audit log as `vault.set_username`.
+      security: [{ owner: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OwnerRequest' }
+      responses:
+        '200':
+          description: Saved.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OwnerResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '412': { $ref: '#/components/responses/NotInitialized' }
         '500': { $ref: '#/components/responses/Internal' }
 
   /v1/projects:

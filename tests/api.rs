@@ -486,3 +486,73 @@ async fn openapi_is_served() {
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(bytes, darkey_api::OPENAPI_YAML.as_bytes());
 }
+
+#[tokio::test]
+async fn owner_username() {
+    let api = Api::new().await;
+    let (s, _) = api
+        .call(
+            "POST",
+            "/v1/vault/init",
+            None,
+            json!({ "password": PW, "username": "no spaces allowed" }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, init) = api
+        .call(
+            "POST",
+            "/v1/vault/init",
+            None,
+            json!({ "password": PW, "username": "  jules " }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let owner = init["token"].as_str().unwrap().to_owned();
+
+    // The status route stays anonymous and does not reveal the name.
+    let (_, status) = api.call("GET", "/v1/vault", None, Value::Null).await;
+    assert!(status.get("username").is_none());
+    let (s, _) = api.call("GET", "/v1/vault/owner", None, Value::Null).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (s, me) = api
+        .call("GET", "/v1/vault/owner", Some(&owner), Value::Null)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(me, json!({ "username": "jules" }));
+
+    let (s, _) = api
+        .call(
+            "PUT",
+            "/v1/vault/owner",
+            Some(&owner),
+            json!({ "username": "x" }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, me) = api
+        .call(
+            "PUT",
+            "/v1/vault/owner",
+            Some(&owner),
+            json!({ "username": "panda" }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(me["username"], "panda");
+    let (_, log) = api
+        .call("GET", "/v1/audit", Some(&owner), Value::Null)
+        .await;
+    assert_eq!(log[0]["action"], "vault.set_username");
+}
+
+#[tokio::test]
+async fn vault_created_without_username() {
+    let (api, owner, _, _) = setup().await;
+    let (s, me) = api
+        .call("GET", "/v1/vault/owner", Some(&owner), Value::Null)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(me, json!({ "username": null }));
+}

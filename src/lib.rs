@@ -32,6 +32,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/vault/unlock", post(vault::unlock))
         .route("/v1/vault/lock", post(vault::lock))
         .route("/v1/vault/password", put(vault::change_password))
+        .route("/v1/vault/owner", get(vault::owner).put(vault::set_owner))
         .route("/v1/projects", get(projects::list).post(projects::create))
         .route("/v1/projects/{id}", delete(projects::delete))
         .route("/v1/projects/{id}/rotate", post(projects::rotate))

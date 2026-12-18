@@ -16,6 +16,40 @@ const MIN_PASSWORD_LEN: usize = 12;
 #[derive(Deserialize)]
 pub struct InitRequest {
     password: String,
+    /// Display name of the owner. Optional so that older clients can still create a vault.
+    #[serde(default)]
+    username: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct OwnerRequest {
+    username: String,
+}
+
+#[derive(Serialize)]
+pub struct OwnerResponse {
+    username: Option<String>,
+}
+
+const USERNAME_MAX: usize = 32;
+
+/// 2 to 32 characters: letters, digits, `.`, `_` and `-`, starting with a letter or a digit.
+/// Kept narrow so it is safe to show anywhere (logs, titles, the shell) without escaping.
+fn validate_username(raw: &str) -> ApiResult<String> {
+    let name = raw.trim();
+    let len = name.chars().count();
+    let valid = (2..=USERNAME_MAX).contains(&len)
+        && name.chars().next().is_some_and(char::is_alphanumeric)
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if valid {
+        Ok(name.to_owned())
+    } else {
+        Err(ApiError::BadRequest(format!(
+            "username must be 2 to {USERNAME_MAX} letters, digits, '.', '_' or '-', starting with a letter or a digit"
+        )))
+    }
 }
 
 #[derive(Serialize)]
@@ -94,6 +128,7 @@ pub async fn init(
             "password must be at least {MIN_PASSWORD_LEN} characters"
         )));
     }
+    let username = req.username.as_deref().map(validate_username).transpose()?;
     if load_header(&state).await?.is_some() {
         return Err(ApiError::AlreadyInitialized);
     }
@@ -107,11 +142,13 @@ pub async fn init(
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))??;
 
-    let inserted =
-        sqlx::query("INSERT INTO vault (id, header) VALUES (1, $1) ON CONFLICT DO NOTHING")
-            .bind(serde_json::to_string(&header)?)
-            .execute(&state.db)
-            .await?;
+    let inserted = sqlx::query(
+        "INSERT INTO vault (id, header, username) VALUES (1, $1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(serde_json::to_string(&header)?)
+    .bind(username)
+    .execute(&state.db)
+    .await?;
     if inserted.rows_affected() == 0 {
         return Err(ApiError::AlreadyInitialized);
     }
@@ -187,4 +224,58 @@ pub async fn change_password(
     )
     .await?;
     Ok(())
+}
+
+/// The owner's profile. Behind the owner token: `GET /v1/vault` stays anonymous, and a server
+/// exposed on the internet does not hand out its owner's name to anyone who asks.
+pub async fn owner(_: Owner, State(state): State<AppState>) -> ApiResult<Json<OwnerResponse>> {
+    let row: Option<(Option<String>,)> = sqlx::query_as("SELECT username FROM vault WHERE id = 1")
+        .fetch_optional(&state.db)
+        .await?;
+    let (username,) = row.ok_or(ApiError::NotInitialized)?;
+    Ok(Json(OwnerResponse { username }))
+}
+
+pub async fn set_owner(
+    _: Owner,
+    State(state): State<AppState>,
+    Json(req): Json<OwnerRequest>,
+) -> ApiResult<Json<OwnerResponse>> {
+    let username = validate_username(&req.username)?;
+    let done = sqlx::query("UPDATE vault SET username = $1 WHERE id = 1")
+        .bind(&username)
+        .execute(&state.db)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(ApiError::NotInitialized);
+    }
+    audit(&state.db, "owner", "vault.set_username", None, None, true).await?;
+    Ok(Json(OwnerResponse {
+        username: Some(username),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_username;
+
+    #[test]
+    fn usernames() {
+        for ok in ["jules", "  jules  ", "a1", "jean-pierre.d", "Zoé_42"] {
+            assert!(validate_username(ok).is_ok(), "{ok}");
+        }
+        assert_eq!(validate_username("  jules ").unwrap(), "jules");
+        for bad in [
+            "",
+            "j",
+            "-jules",
+            "_x",
+            "a b",
+            "jules!",
+            "<b>x</b>",
+            &"a".repeat(33),
+        ] {
+            assert!(validate_username(bad).is_err(), "{bad:?}");
+        }
+    }
 }
