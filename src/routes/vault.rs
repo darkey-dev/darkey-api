@@ -12,10 +12,13 @@ use crate::state::{AppState, OWNER_SESSION_TTL};
 use crate::util::audit;
 
 const MIN_PASSWORD_LEN: usize = 12;
+const MAX_USERNAME_LEN: usize = 64;
 
 #[derive(Deserialize)]
 pub struct InitRequest {
     password: String,
+    #[serde(default)]
+    username: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -41,6 +44,7 @@ pub struct UnlockResponse {
 pub struct StatusResponse {
     initialized: bool,
     unlocked: bool,
+    username: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -67,10 +71,26 @@ async fn open_session(state: &AppState, vault: Vault) -> ApiResult<String> {
     Ok(token)
 }
 
+/// Trimmed, 1 to 64 characters, no control characters.
+fn normalize_username(raw: &str) -> ApiResult<String> {
+    let name = raw.trim();
+    let len = name.chars().count();
+    if len == 0 || len > MAX_USERNAME_LEN || name.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest(format!(
+            "username must be 1 to {MAX_USERNAME_LEN} characters, without control characters"
+        )));
+    }
+    Ok(name.to_owned())
+}
+
 pub async fn status(State(state): State<AppState>) -> ApiResult<Json<StatusResponse>> {
+    let row: Option<(Option<String>,)> = sqlx::query_as("SELECT username FROM vault WHERE id = 1")
+        .fetch_optional(&state.db)
+        .await?;
     Ok(Json(StatusResponse {
-        initialized: load_header(&state).await?.is_some(),
+        initialized: row.is_some(),
         unlocked: state.vault.read().await.is_some(),
+        username: row.and_then(|(u,)| u),
     }))
 }
 
@@ -94,6 +114,11 @@ pub async fn init(
             "password must be at least {MIN_PASSWORD_LEN} characters"
         )));
     }
+    let username = req
+        .username
+        .as_deref()
+        .map(normalize_username)
+        .transpose()?;
     if load_header(&state).await?.is_some() {
         return Err(ApiError::AlreadyInitialized);
     }
@@ -107,11 +132,13 @@ pub async fn init(
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))??;
 
-    let inserted =
-        sqlx::query("INSERT INTO vault (id, header) VALUES (1, $1) ON CONFLICT DO NOTHING")
-            .bind(serde_json::to_string(&header)?)
-            .execute(&state.db)
-            .await?;
+    let inserted = sqlx::query(
+        "INSERT INTO vault (id, header, username) VALUES (1, $1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(serde_json::to_string(&header)?)
+    .bind(username)
+    .execute(&state.db)
+    .await?;
     if inserted.rows_affected() == 0 {
         return Err(ApiError::AlreadyInitialized);
     }

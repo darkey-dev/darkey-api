@@ -52,8 +52,8 @@ La spec complète (routes, authentification, corps, codes d'erreur) est dans [`o
 |---|---|---|---|
 | GET | `/v1/health` | aucune | `ok` |
 | GET | `/v1/openapi.yaml` | aucune | Spec OpenAPI 3.1 |
-| GET | `/v1/vault` | aucune | Coffre initialisé / déverrouillé ? |
-| POST | `/v1/vault/init` | aucune | `{password}` → phrase de secours (affichée une seule fois) + token propriétaire. Limité (`429`). |
+| GET | `/v1/vault` | aucune | Coffre initialisé / déverrouillé ? Nom d'utilisateur (`username`, `null` si absent) |
+| POST | `/v1/vault/init` | aucune | `{password, username?}` (nom de 1 à 64 caractères après suppression des espaces autour, sans caractère de contrôle) → phrase de secours (affichée une seule fois) + token propriétaire. Limité (`429`). |
 | POST | `/v1/vault/unlock` | aucune | `{password}` ou `{recovery_phrase}` → token propriétaire (12 h). Limité (`429`). |
 | POST | `/v1/vault/lock` | propriétaire | Efface la clé maître de la mémoire et ferme les sessions |
 | PUT | `/v1/vault/password` | propriétaire | `{new_password}` |

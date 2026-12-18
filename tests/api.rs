@@ -377,6 +377,83 @@ async fn input_validation() {
 }
 
 #[tokio::test]
+async fn init_with_username_is_shown_in_status() {
+    let api = Api::new().await;
+    let (s, st) = api.call("GET", "/v1/vault", None, Value::Null).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        st,
+        json!({ "initialized": false, "unlocked": false, "username": null })
+    );
+    let (s, init) = api
+        .call(
+            "POST",
+            "/v1/vault/init",
+            None,
+            json!({ "password": PW, "username": "  Ada Lovelace  " }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let owner = init["token"].as_str().unwrap().to_owned();
+    let (_, st) = api.call("GET", "/v1/vault", None, Value::Null).await;
+    assert_eq!(
+        st,
+        json!({ "initialized": true, "unlocked": true, "username": "Ada Lovelace" })
+    );
+    api.call("POST", "/v1/vault/lock", Some(&owner), Value::Null)
+        .await;
+    let (_, st) = api.call("GET", "/v1/vault", None, Value::Null).await;
+    assert_eq!(st["unlocked"], false);
+    assert_eq!(st["username"], "Ada Lovelace", "readable while locked");
+}
+
+#[tokio::test]
+async fn init_without_username_still_works() {
+    let (api, _, _, _) = setup().await;
+    let (_, st) = api.call("GET", "/v1/vault", None, Value::Null).await;
+    assert_eq!(
+        st,
+        json!({ "initialized": true, "unlocked": true, "username": null })
+    );
+}
+
+#[tokio::test]
+async fn username_validation() {
+    let api = Api::new().await;
+    let max = "é".repeat(64);
+    for bad in [
+        json!(""),
+        json!("   "),
+        json!("a\u{7}b"),
+        json!("line\nbreak"),
+        json!(format!("{max}x")),
+    ] {
+        let (s, _) = api
+            .call(
+                "POST",
+                "/v1/vault/init",
+                None,
+                json!({ "password": PW, "username": bad }),
+            )
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let (_, st) = api.call("GET", "/v1/vault", None, Value::Null).await;
+    assert_eq!(st["initialized"], false, "nothing was created");
+    let (s, _) = api
+        .call(
+            "POST",
+            "/v1/vault/init",
+            None,
+            json!({ "password": PW, "username": max }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "64 characters is accepted");
+    let (_, st) = api.call("GET", "/v1/vault", None, Value::Null).await;
+    assert_eq!(st["username"], max);
+}
+
+#[tokio::test]
 async fn unlock_attempts_are_rate_limited_per_client() {
     let (api, owner, _, _) = setup().await;
     api.call("POST", "/v1/vault/lock", Some(&owner), Value::Null)

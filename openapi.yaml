@@ -91,17 +91,28 @@ components:
       type: string
       minLength: 12
       description: At least 12 characters (Unicode scalar values).
+    Username:
+      type: string
+      minLength: 1
+      maxLength: 64
+      description: |
+        Display name of the vault owner. Trimmed before it is stored; 1 to 64 characters
+        (Unicode scalar values) after trimming, no control characters.
     VaultStatus:
       type: object
-      required: [initialized, unlocked]
+      required: [initialized, unlocked, username]
       properties:
         initialized: { type: boolean }
         unlocked: { type: boolean }
+        username:
+          type: [string, 'null']
+          description: Set at init; `null` when the vault is not initialized or was created without one.
     InitRequest:
       type: object
       required: [password]
       properties:
         password: { $ref: '#/components/schemas/Password' }
+        username: { $ref: '#/components/schemas/Username' }
     InitResponse:
       type: object
       required: [recovery_phrase, token]
