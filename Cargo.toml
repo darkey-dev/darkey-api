@@ -1,0 +1,11 @@
+[package]
+name = "darkey-api"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8.9"
+axum-server = { version = "0.9.2", features = ["tls-rustls"] }
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
