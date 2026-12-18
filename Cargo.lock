@@ -458,7 +458,7 @@ dependencies = [
 [[package]]
 name = "darkey-core"
 version = "0.1.0"
-source = "git+https://github.com/darkey-dev/darkey-core?branch=feat%2Fcore-crypto#2fffb6b8e4727db739b5bfe7f8de409697534e5c"
+source = "git+https://github.com/darkey-dev/darkey-core?branch=main#8b851c5f7219f0cf54e283b4786c3bcdee5e8408"
 dependencies = [
  "argon2",
  "bip39",

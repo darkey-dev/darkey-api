@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-darkey-core = { git = "https://github.com/darkey-dev/darkey-core", branch = "feat/core-crypto" }
+darkey-core = { git = "https://github.com/darkey-dev/darkey-core", branch = "main" }
 axum = "0.8.9"
 axum-server = { version = "0.9.2", features = ["tls-rustls"] }
 base64 = "0.23.1"
