@@ -266,9 +266,18 @@ components:
           type: [integer, 'null']
           format: int64
           description: When the grant ends (Unix seconds); `null` means permanent.
+    SecretGrant:
+      type: object
+      required: [project_id, secret_name, expires_at]
+      properties:
+        project_id: { type: string }
+        secret_name: { $ref: '#/components/schemas/SecretName' }
+        expires_at:
+          $ref: '#/components/schemas/Timestamp'
+          description: When the grant ends. Always set; such grants are never permanent.
     AgentInfo:
       type: object
-      required: [id, name, projects, grants, created_at, expires_at, revoked_at]
+      required: [id, name, projects, grants, secret_grants, created_at, expires_at, revoked_at]
       properties:
         id: { type: string }
         name: { type: string }
@@ -280,6 +289,12 @@ components:
           type: array
           items: { $ref: '#/components/schemas/Grant' }
           description: The same projects, with when each grant ends.
+        secret_grants:
+          type: array
+          items: { $ref: '#/components/schemas/SecretGrant' }
+          description: |
+            Single secrets opened by approved access requests, still valid. They do not open the
+            rest of their project.
         created_at: { $ref: '#/components/schemas/Timestamp' }
         expires_at:
           oneOf:
@@ -297,7 +312,10 @@ components:
         names:
           type: array
           items: { $ref: '#/components/schemas/SecretName' }
-          description: Only these secrets. Absent or empty means every secret of the project.
+          description: |
+            Only these secrets. Absent or empty means every secret the agent may read in the
+            project: all of them with the whole project in scope, else only those granted one by
+            one.
     ResolveResponse:
       type: object
       required: [secrets, files]
@@ -317,7 +335,7 @@ components:
           description: File secrets, by name. Always present, possibly empty.
     Me:
       type: object
-      required: [id, name, projects]
+      required: [id, name, projects, secrets]
       properties:
         id: { type: string }
         name: { type: string }
@@ -334,15 +352,31 @@ components:
                 type: [integer, 'null']
                 format: int64
                 description: When this access ends; `null` means permanent.
+        secrets:
+          type: array
+          description: |
+            Single secrets of other projects, granted by approved access requests, sorted by
+            project name then secret name. Names only, never values.
+          items:
+            type: object
+            required: [project_id, project_name, name, expires_at]
+            properties:
+              project_id: { type: string }
+              project_name: { type: string }
+              name: { $ref: '#/components/schemas/SecretName' }
+              expires_at: { $ref: '#/components/schemas/Timestamp' }
     AccessRequestStatus:
       type: string
       enum: [pending, approved, denied, expired]
       description: A pending request reads as `expired` once its `expires_at` has passed.
     CreateAccessRequest:
       type: object
-      required: [project, reason]
+      required: [project, secret, reason]
       properties:
         project: { type: string, description: Project id or name. }
+        secret:
+          $ref: '#/components/schemas/SecretName'
+          description: The one secret asked for. An approval opens this secret only, never the project.
         reason:
           type: string
           minLength: 1
@@ -356,7 +390,7 @@ components:
           minimum: 60
           maximum: 86400
           default: 3600
-          description: How long access lasts once approved.
+          description: How long access to the secret lasts once approved.
     CreatedAccessRequest:
       type: object
       required: [id, status, expires_at]
@@ -368,26 +402,32 @@ components:
           description: Deadline for the owner's answer (creation + 600 s).
     AgentAccessRequest:
       type: object
-      required: [id, status, project_id, granted_until]
+      required: [id, status, project_id, secret, granted_until]
       properties:
         id: { type: string }
         status: { $ref: '#/components/schemas/AccessRequestStatus' }
         project_id: { type: string }
+        secret:
+          type: [string, 'null']
+          description: The secret asked for; `null` for requests made before per-secret grants.
         granted_until:
           type: [integer, 'null']
           format: int64
           description: |
-            When approved: when the granted access ends, or `null` if the agent already had
-            permanent access. `null` in every other status.
+            When approved: when access to the secret ends (a later approval may have extended
+            it). `null` in every other status.
     AccessRequest:
       type: object
-      required: [id, agent_id, agent_name, project_id, project_name, reason, ttl_secs, status, created_at, expires_at]
+      required: [id, agent_id, agent_name, project_id, project_name, secret_name, reason, ttl_secs, status, created_at, expires_at]
       properties:
         id: { type: string }
         agent_id: { type: string }
         agent_name: { type: string }
         project_id: { type: string }
         project_name: { type: string }
+        secret_name:
+          type: [string, 'null']
+          description: The secret asked for; `null` for requests made before per-secret grants.
         reason:
           type: string
           description: Written by the agent. Display as plain text, never as HTML or Markdown.
@@ -809,8 +849,10 @@ paths:
         Used by `darkey run`, the injection proxy and the MCP server to inject values into a
         child process or an outgoing request. The agent process itself should never hold the agent
         token. Each returned secret, and each refused request, is audited as `secret.resolve`.
-        Text secrets are in `secrets`, file secrets in `files`. Only projects the agent may use
-        now are accepted: a time-limited grant that has ended gets `403`.
+        Text secrets are in `secrets`, file secrets in `files`. With the whole project in scope,
+        every secret (or the `names` asked for). Otherwise, with valid per-secret grants in the
+        project, only those secrets, intersected with `names`; a name outside them is left out
+        and audited as refused. With neither (or only ended grants), `403`.
       security: [{ agent: [] }]
       requestBody:
         required: true
@@ -833,7 +875,7 @@ paths:
     get:
       tags: [agents]
       operationId: agentMe
-      summary: The calling agent and the projects it may use now. No secrets.
+      summary: The calling agent, the projects and single secrets it may use now. No values.
       security: [{ agent: [] }]
       responses:
         '200':
@@ -848,11 +890,12 @@ paths:
     post:
       tags: [access]
       operationId: createAccessRequest
-      summary: Ask the owner for access to a project, with a reason.
+      summary: Ask the owner for access to one secret, with a reason.
       description: |
-        For a project the agent may not use, or whose grant has ended. The owner has 600 s to
-        answer, after which the request reads as `expired`. At most 3 pending requests per
-        agent, and one per project. Audited as `access.request`.
+        For a secret the agent may not read, or whose grant has ended. An approval opens that
+        secret alone, never the rest of the project. The owner has 600 s to answer, after which
+        the request reads as `expired`. At most 3 pending requests per agent, and one per
+        secret. Audited as `access.request`.
       security: [{ agent: [] }]
       requestBody:
         required: true
@@ -868,12 +911,14 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404':
-          description: No project with this id or name.
+          description: No project with this id or name, or no such secret in it.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: The agent already has access to the project, or a request for it is pending.
+          description: |
+            The agent can already read the secret (whole project in scope, or a valid grant for
+            it), or a request for it is pending.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -930,17 +975,21 @@ paths:
     post:
       tags: [access]
       operationId: approveAccessRequest
-      summary: Grant the agent access to the project for `ttl_secs`.
+      summary: Grant the agent the requested secret for `ttl_secs`.
       description: |
-        Adds the project to the agent until now + `ttl_secs`. A permanent grant stays permanent,
-        and a longer temporary one is not shortened. Audited as `access.approve`.
+        Opens the one secret named by the request until now + `ttl_secs`; the rest of the
+        project stays closed. A longer grant for the same secret is not shortened. Deleting the
+        secret or its project removes the grant. Audited as `access.approve`.
       security: [{ owner: [] }]
       responses:
         '200': { $ref: '#/components/responses/Empty' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
-          description: The request is not pending (approved, denied or expired), or the agent is revoked or expired.
+          description: |
+            The request is not pending (approved, denied or expired), the agent is revoked or
+            expired, the secret no longer exists, or the request names no secret (made before
+            per-secret grants).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

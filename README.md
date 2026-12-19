@@ -62,14 +62,14 @@ La spec complète (routes, authentification, corps, codes d'erreur) est dans [`o
 | POST | `/v1/projects/{id}/rotate` | propriétaire | Nouvelle clé de projet, secrets re-chiffrés |
 | GET | `/v1/projects/{id}/secrets` | propriétaire | Noms, type (`kind`), nom de fichier, taille et dates, sans valeurs |
 | GET / PUT / DELETE | `/v1/projects/{id}/secrets/{NAME}` | propriétaire | Lire / écrire `{value}` ou `{kind: "file", filename, content_b64}` / supprimer |
-| GET / POST | `/v1/agents` | propriétaire | Liste (avec `grants` : échéance de chaque accès) / crée `{name, projects, ttl_secs?}` → token d'agent (affiché une seule fois) |
+| GET / POST | `/v1/agents` | propriétaire | Liste (avec `grants` : échéance de chaque accès projet, et `secret_grants` : clés ouvertes une à une) / crée `{name, projects, ttl_secs?}` → token d'agent (affiché une seule fois) |
 | DELETE | `/v1/agents/{id}` | propriétaire | Révoque |
-| POST | `/v1/agent/resolve` | agent | `{project, names?}` → `{secrets, files}`, pour la CLI qui les injecte |
-| GET | `/v1/agent/me` | agent | L'agent et les projets qu'il peut utiliser maintenant (noms, échéances), jamais de secret |
-| POST | `/v1/agent/access-requests` | agent | `{project, reason, ttl_secs?}` → `202 {id, status, expires_at}` |
-| GET | `/v1/agent/access-requests/{id}` | agent | `{id, status, project_id, granted_until}` ; seul l'agent demandeur peut la lire |
+| POST | `/v1/agent/resolve` | agent | `{project, names?}` → `{secrets, files}`, pour la CLI qui les injecte ; sans le projet entier, seulement les clés accordées |
+| GET | `/v1/agent/me` | agent | L'agent, ses projets (`projects`) et les clés accordées une à une (`secrets`), avec échéances, jamais de valeur |
+| POST | `/v1/agent/access-requests` | agent | `{project, secret, reason, ttl_secs?}` → `202 {id, status, expires_at}` |
+| GET | `/v1/agent/access-requests/{id}` | agent | `{id, status, project_id, secret, granted_until}` ; seul l'agent demandeur peut la lire |
 | GET | `/v1/access-requests` | propriétaire | `?status=pending` : demandes en attente, les plus anciennes d'abord |
-| POST | `/v1/access-requests/{id}/approve` | propriétaire | Accorde l'accès pour `ttl_secs` |
+| POST | `/v1/access-requests/{id}/approve` | propriétaire | Ouvre la clé demandée, et elle seule, pour `ttl_secs` |
 | POST | `/v1/access-requests/{id}/deny` | propriétaire | Refuse |
 | GET | `/v1/audit` | propriétaire | `?limit=&before_id=` |
 
@@ -84,14 +84,17 @@ Un secret est soit un texte (`kind: "text"`, par défaut), soit un fichier (`kin
 
 ### Demandes d'accès
 
-Un agent peut demander l'accès à un projet qui ne lui est pas ouvert (ou dont l'accès a expiré), avec une justification. Le propriétaire répond Oui ou Non, en général depuis la popup de l'app desktop.
+Un agent peut demander l'accès à **une clé** (un secret) d'un projet qui ne lui est pas ouvert, avec une justification. Le propriétaire répond Oui ou Non, en général depuis la popup de l'app desktop. Un « oui » ouvre cette clé seule, pour une durée limitée, jamais le reste du projet.
 
-1. L'agent envoie `POST /v1/agent/access-requests` avec `{"project": "<id ou nom>", "reason": "…", "ttl_secs": 3600}`. La raison fait de 1 à 500 caractères après suppression des espaces autour, sans caractère de contrôle autre que le saut de ligne et la tabulation. `ttl_secs` (durée de l'accès s'il est accordé) va de 60 à 86 400, 3 600 par défaut. Réponse `202`. Projet inconnu : `404`. Accès déjà valide, ou demande déjà en attente pour ce projet : `409`. Plus de 3 demandes en attente pour cet agent : `429` avec `Retry-After`. Un agent révoqué ou expiré reçoit `401`.
-2. Le propriétaire voit la demande dans `GET /v1/access-requests?status=pending` (nom de l'agent, du projet, raison, durée, échéance). Il a 10 minutes pour répondre ; ensuite la demande passe à `expired`. La raison est écrite par l'agent : à afficher en texte brut.
-3. `approve` ouvre le projet à l'agent jusqu'à maintenant + `ttl_secs` (un accès permanent reste permanent). `deny` refuse. Une demande qui n'est plus en attente répond `409`.
-4. L'agent suit l'état avec `GET /v1/agent/access-requests/{id}` (`pending`, `approved`, `denied` ou `expired`, et `granted_until`).
+1. L'agent envoie `POST /v1/agent/access-requests` avec `{"project": "<id ou nom>", "secret": "STRIPE_KEY", "reason": "…", "ttl_secs": 3600}`. La raison fait de 1 à 500 caractères après suppression des espaces autour, sans caractère de contrôle autre que le saut de ligne et la tabulation. `ttl_secs` (durée de l'accès s'il est accordé) va de 60 à 86 400, 3 600 par défaut. Réponse `202`. Projet ou clé inconnus : `404`. L'agent lit déjà cette clé (projet entier, ou accès encore valide à la clé), ou une demande est déjà en attente pour elle : `409`. Plus de 3 demandes en attente pour cet agent : `429` avec `Retry-After`. Un agent révoqué ou expiré reçoit `401`.
+2. Le propriétaire voit la demande dans `GET /v1/access-requests?status=pending` (nom de l'agent, du projet, de la clé `secret_name`, raison, durée, échéance). Il a 10 minutes pour répondre ; ensuite la demande passe à `expired`. La raison est écrite par l'agent : à afficher en texte brut.
+3. `approve` ouvre la clé à l'agent jusqu'à maintenant + `ttl_secs` (table `agent_secret_grants` ; un accès plus long à la même clé n'est pas raccourci). `deny` refuse. Une demande qui n'est plus en attente, ou dont la clé a été supprimée, répond `409`.
+4. L'agent suit l'état avec `GET /v1/agent/access-requests/{id}` (`pending`, `approved`, `denied` ou `expired`, `secret` et `granted_until`).
+5. `POST /v1/agent/resolve` sur ce projet renvoie alors les seules clés accordées (filtrées par `names` si présent) ; une autre clé du projet reste absente, et la demander est journalisé comme refusé. Sans aucune clé accordée valide : `403`.
 
-Journal d'audit : `access.request`, `access.approve`, `access.deny`. Les accès temporaires expirés ne comptent plus pour `/v1/agent/resolve`, `/v1/agent/me` ni `GET /v1/agents`.
+Supprimer la clé ou le projet supprime l'accès accordé ; une demande en attente pour une clé supprimée passe à `expired`. Les demandes d'avant ce fonctionnement (projet entier, sans clé) encore en attente sont passées à `expired` par la migration 0005.
+
+Journal d'audit : `access.request`, `access.approve`, `access.deny` (avec le nom de la clé). Les accès temporaires expirés ne comptent plus pour `/v1/agent/resolve`, `/v1/agent/me` ni `GET /v1/agents`.
 
 ## Tests
 

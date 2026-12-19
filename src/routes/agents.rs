@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{AGENT_PREFIX, Agent, Owner, hash_hex, new_token};
 use crate::error::{ApiError, ApiResult};
+use crate::routes::access::granted_secrets;
 use crate::routes::projects::project_key;
 use crate::state::AppState;
 use crate::util::{audit, now};
@@ -43,6 +44,14 @@ pub struct Grant {
     expires_at: Option<i64>,
 }
 
+/// One secret opened by an approved access request, until `expires_at`.
+#[derive(Serialize)]
+pub struct SecretGrant {
+    project_id: String,
+    secret_name: String,
+    expires_at: i64,
+}
+
 #[derive(Serialize)]
 pub struct AgentInfo {
     id: String,
@@ -51,6 +60,8 @@ pub struct AgentInfo {
     projects: Vec<String>,
     /// The same projects, with when each grant ends.
     grants: Vec<Grant>,
+    /// Single secrets opened by approved access requests, still valid.
+    secret_grants: Vec<SecretGrant>,
     created_at: i64,
     expires_at: Option<i64>,
     revoked_at: Option<i64>,
@@ -85,10 +96,21 @@ pub struct MeProject {
 }
 
 #[derive(Serialize)]
+pub struct MeSecret {
+    project_id: String,
+    project_name: String,
+    name: String,
+    expires_at: i64,
+}
+
+#[derive(Serialize)]
 pub struct Me {
     id: String,
     name: String,
+    /// Whole projects.
     projects: Vec<MeProject>,
+    /// Single secrets of other projects, granted for a limited time.
+    secrets: Vec<MeSecret>,
 }
 
 pub async fn create(
@@ -169,6 +191,14 @@ pub async fn list(_: Owner, State(state): State<AppState>) -> ApiResult<Json<Vec
         .bind(now())
         .fetch_all(&state.db)
         .await?;
+        let secret_grants: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT project_id, secret_name, expires_at FROM agent_secret_grants
+             WHERE agent_id = $1 AND expires_at > $2 ORDER BY project_id, secret_name",
+        )
+        .bind(&id)
+        .bind(now())
+        .fetch_all(&state.db)
+        .await?;
         out.push(AgentInfo {
             id,
             name,
@@ -177,6 +207,14 @@ pub async fn list(_: Owner, State(state): State<AppState>) -> ApiResult<Json<Vec
                 .into_iter()
                 .map(|(project_id, expires_at)| Grant {
                     project_id,
+                    expires_at,
+                })
+                .collect(),
+            secret_grants: secret_grants
+                .into_iter()
+                .map(|(project_id, secret_name, expires_at)| SecretGrant {
+                    project_id,
+                    secret_name,
                     expires_at,
                 })
                 .collect(),
@@ -209,13 +247,34 @@ pub async fn revoke(
 /// Used by the Darkey CLI (`darkey run`, the proxy, MCP) on the agent's behalf, so it can inject
 /// values into a child process or an outgoing request. The agent process itself should never
 /// hold the agent token.
+///
+/// With the whole project in scope, every secret (or the `names` asked for). Otherwise only the
+/// secrets granted one by one by approved access requests, still filtered by `names`.
 pub async fn resolve(
     agent: Agent,
     State(state): State<AppState>,
     Json(req): Json<ResolveRequest>,
 ) -> ApiResult<Json<ResolveResponse>> {
     let actor = format!("agent:{}", agent.id);
-    if !agent.projects.contains(&req.project) {
+    let granted = if agent.projects.contains(&req.project) {
+        None
+    } else {
+        Some(granted_secrets(&state.db, &agent.id, &req.project).await?)
+    };
+    if let Some(granted) = &granted {
+        for name in req.names.iter().filter(|n| !granted.contains(n)) {
+            audit(
+                &state.db,
+                &actor,
+                "secret.resolve",
+                Some(&req.project),
+                Some(name),
+                false,
+            )
+            .await?;
+        }
+    }
+    if granted.as_ref().is_some_and(|g| g.is_empty()) {
         audit(
             &state.db,
             &actor,
@@ -236,7 +295,9 @@ pub async fn resolve(
     let mut secrets = BTreeMap::new();
     let mut files = BTreeMap::new();
     for (name, sealed, kind, filename) in rows {
-        if !req.names.is_empty() && !req.names.contains(&name) {
+        if (!req.names.is_empty() && !req.names.contains(&name))
+            || granted.as_ref().is_some_and(|g| !g.contains(&name))
+        {
             continue;
         }
         let sealed: Sealed = serde_json::from_str(&sealed)?;
@@ -269,7 +330,7 @@ pub async fn resolve(
     Ok(Json(ResolveResponse { secrets, files }))
 }
 
-/// What the agent may use now: project names and grant ends, never secrets.
+/// What the agent may use now: projects, single granted secrets and grant ends, never values.
 pub async fn me(agent: Agent, State(state): State<AppState>) -> ApiResult<Json<Me>> {
     let (name,): (String,) = sqlx::query_as("SELECT name FROM agents WHERE id = $1")
         .bind(&agent.id)
@@ -285,7 +346,26 @@ pub async fn me(agent: Agent, State(state): State<AppState>) -> ApiResult<Json<M
     .bind(now())
     .fetch_all(&state.db)
     .await?;
+    let secrets: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT p.id, p.name, g.secret_name, g.expires_at FROM agent_secret_grants g
+         JOIN projects p ON p.id = g.project_id
+         WHERE g.agent_id = $1 AND g.expires_at > $2
+         ORDER BY p.name, g.secret_name",
+    )
+    .bind(&agent.id)
+    .bind(now())
+    .fetch_all(&state.db)
+    .await?;
     Ok(Json(Me {
+        secrets: secrets
+            .into_iter()
+            .map(|(project_id, project_name, name, expires_at)| MeSecret {
+                project_id,
+                project_name,
+                name,
+                expires_at,
+            })
+            .collect(),
         id: agent.id,
         name,
         projects: rows

@@ -353,6 +353,15 @@ pub async fn delete_secret(
     if done.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
+    // Its grants go with it (foreign key); a pending request for it can no longer be approved.
+    sqlx::query(
+        "UPDATE access_requests SET status = 'expired'
+         WHERE project_id = $1 AND secret_name = $2 AND status = 'pending'",
+    )
+    .bind(&id)
+    .bind(&name)
+    .execute(&state.db)
+    .await?;
     audit(
         &state.db,
         "owner",
