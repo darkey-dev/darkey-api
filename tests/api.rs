@@ -921,7 +921,7 @@ async fn access_request_approve_grants_one_secret_for_a_time() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         me,
-        json!({ "id": agent_id, "name": "claude", "projects": [{ "id": billing, "name": "billing", "expires_at": null }], "secrets": [] })
+        json!({ "id": agent_id, "name": "claude", "permissions": [], "projects": [{ "id": billing, "name": "billing", "expires_at": null }], "secrets": [] })
     );
 
     let (s, _) = resolve(&api, &token, json!({ "project": other })).await;
@@ -1770,6 +1770,23 @@ async fn agent_without_projects_works_through_requests() {
     assert_eq!(s, StatusCode::OK);
 }
 
+/// An agent like [`agent_for`], with the `keys.list` permission the catalog needs.
+async fn lister_for(api: &Api, owner: &str, projects: &[&str]) -> (String, String) {
+    let (s, a) = api
+        .call(
+            "POST",
+            "/v1/agents",
+            Some(owner),
+            json!({ "name": "claude", "projects": projects, "permissions": ["keys.list"] }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    (
+        a["id"].as_str().unwrap().to_owned(),
+        a["token"].as_str().unwrap().to_owned(),
+    )
+}
+
 async fn catalog(api: &Api, token: &str) -> (StatusCode, Value) {
     api.call("GET", "/v1/agent/catalog", Some(token), Value::Null)
         .await
@@ -1803,7 +1820,7 @@ async fn catalog_lists_every_project_and_key_name_never_a_value() {
         json!({ "kind": "file", "filename": "AuthKey_SECRETNAME.p8", "content_b64": b64(P8.as_bytes()) }),
     )
     .await;
-    let (agent_id, token) = agent_for(&api, &owner, &[]).await;
+    let (agent_id, token) = lister_for(&api, &owner, &[]).await;
 
     // No project: every project and key name, nothing usable.
     let (s, c) = catalog(&api, &token).await;
@@ -1884,7 +1901,7 @@ async fn catalog_lists_every_project_and_key_name_never_a_value() {
     );
 
     // Permanent scope: full, no end.
-    let (_, permanent) = agent_for(&api, &owner, &[&billing]).await;
+    let (_, permanent) = lister_for(&api, &owner, &[&billing]).await;
     let (_, c) = catalog(&api, &permanent).await;
     assert_eq!(c["projects"][1]["access"], "full");
     assert_eq!(c["projects"][1]["expires_at"], Value::Null);
@@ -1919,7 +1936,41 @@ async fn catalog_lists_every_project_and_key_name_never_a_value() {
 
 #[tokio::test]
 async fn catalog_lists_every_secret_name_with_access_and_no_value() {
-    let (api, owner, billing, other, _, token) = access_setup().await;
+    let (api, owner, billing, other, _, plain) = access_setup().await;
+    let (s, r) = api
+        .call("GET", "/v1/agent/catalog", Some(&plain), Value::Null)
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "keys.list is opt-in");
+    assert!(r["error"].as_str().unwrap().contains("keys.list"));
+
+    let (s, a) = api
+        .call(
+            "POST",
+            "/v1/agents",
+            Some(&owner),
+            json!({ "name": "lister", "projects": [billing], "permissions": ["keys.list"] }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let token = a["token"].as_str().unwrap().to_owned();
+    let (_, me) = api
+        .call("GET", "/v1/agent/me", Some(&token), Value::Null)
+        .await;
+    assert_eq!(me["permissions"], json!(["keys.list"]));
+    let (_, agents) = api
+        .call("GET", "/v1/agents", Some(&owner), Value::Null)
+        .await;
+    assert_eq!(agents[0]["permissions"], json!([]));
+    assert_eq!(agents[1]["permissions"], json!(["keys.list"]));
+    let (s, _) = api
+        .call(
+            "POST",
+            "/v1/agents",
+            Some(&owner),
+            json!({ "name": "x", "projects": [], "permissions": ["vault.unlock"] }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "unknown permission");
 
     let (s, c) = api
         .call("GET", "/v1/agent/catalog", Some(&token), Value::Null)
@@ -1961,4 +2012,37 @@ async fn catalog_lists_every_secret_name_with_access_and_no_value() {
         .call("GET", "/v1/agent/catalog", Some(&owner), Value::Null)
         .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED, "agents only");
+}
+
+#[tokio::test]
+async fn catalog_needs_the_keys_list_permission() {
+    let (api, owner, billing, _) = setup().await;
+    let (_, plain) = agent_for(&api, &owner, &[&billing]).await;
+    let (s, r) = catalog(&api, &plain).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "keys.list is opt-in");
+    assert!(r["error"].as_str().unwrap().contains("keys.list"), "{r}");
+    assert!(!r.to_string().contains("STRIPE_KEY"));
+
+    let (_, lister) = lister_for(&api, &owner, &[]).await;
+    let (s, _) = catalog(&api, &lister).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, me) = api
+        .call("GET", "/v1/agent/me", Some(&lister), Value::Null)
+        .await;
+    assert_eq!(me["permissions"], json!(["keys.list"]));
+    let (_, agents) = api
+        .call("GET", "/v1/agents", Some(&owner), Value::Null)
+        .await;
+    assert_eq!(agents[0]["permissions"], json!([]));
+    assert_eq!(agents[1]["permissions"], json!(["keys.list"]));
+
+    let (s, _) = api
+        .call(
+            "POST",
+            "/v1/agents",
+            Some(&owner),
+            json!({ "name": "x", "projects": [], "permissions": ["vault.unlock"] }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "unknown permission");
 }

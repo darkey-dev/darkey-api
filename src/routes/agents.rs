@@ -12,10 +12,18 @@ use crate::routes::projects::project_key;
 use crate::state::AppState;
 use crate::util::{audit, now};
 
+/// Abilities an agent can be given at creation, beyond using the secrets it has access to.
+pub const PERMISSIONS: [&str; 1] = [KEYS_LIST];
+/// List every project and the names of its secrets (`GET /v1/agent/catalog`).
+pub const KEYS_LIST: &str = "keys.list";
+
 #[derive(Deserialize)]
 pub struct CreateAgent {
     name: String,
     projects: Vec<String>,
+    /// Among [`PERMISSIONS`]. Absent means none.
+    #[serde(default)]
+    permissions: Vec<String>,
     /// Seconds from now. `None` means no expiry.
     ttl_secs: Option<i64>,
 }
@@ -62,6 +70,7 @@ pub struct AgentInfo {
     grants: Vec<Grant>,
     /// Single secrets opened by approved access requests, still valid.
     secret_grants: Vec<SecretGrant>,
+    permissions: Vec<String>,
     created_at: i64,
     expires_at: Option<i64>,
     revoked_at: Option<i64>,
@@ -133,6 +142,8 @@ pub struct Catalog {
 pub struct Me {
     id: String,
     name: String,
+    /// Optional abilities, among [`PERMISSIONS`].
+    permissions: Vec<String>,
     /// Whole projects.
     projects: Vec<MeProject>,
     /// Single secrets of other projects, granted for a limited time.
@@ -149,6 +160,16 @@ pub async fn create(
     }
     if req.ttl_secs.is_some_and(|t| t <= 0) {
         return Err(ApiError::BadRequest("ttl_secs must be positive".into()));
+    }
+    if let Some(p) = req
+        .permissions
+        .iter()
+        .find(|p| !PERMISSIONS.contains(&p.as_str()))
+    {
+        return Err(ApiError::BadRequest(format!(
+            "unknown permission {p}, known: {}",
+            PERMISSIONS.join(", ")
+        )));
     }
     let id = uuid::Uuid::new_v4().to_string();
     let token = new_token(AGENT_PREFIX)?;
@@ -179,6 +200,15 @@ pub async fn create(
             .bind(project)
             .execute(&mut *tx)
             .await?;
+    }
+    for permission in &req.permissions {
+        sqlx::query(
+            "INSERT INTO agent_permissions (agent_id, permission) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(&id)
+        .bind(permission)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     audit(&state.db, "owner", "agent.create", None, None, true).await?;
@@ -220,7 +250,9 @@ pub async fn list(_: Owner, State(state): State<AppState>) -> ApiResult<Json<Vec
         .bind(now())
         .fetch_all(&state.db)
         .await?;
+        let permissions = permissions(&state.db, &id).await?;
         out.push(AgentInfo {
+            permissions,
             id,
             name,
             projects: grants.iter().map(|(p, _)| p.clone()).collect(),
@@ -377,7 +409,9 @@ pub async fn me(agent: Agent, State(state): State<AppState>) -> ApiResult<Json<M
     .bind(now())
     .fetch_all(&state.db)
     .await?;
+    let permissions = permissions(&state.db, &agent.id).await?;
     Ok(Json(Me {
+        permissions,
         secrets: secrets
             .into_iter()
             .map(|(project_id, project_name, name, expires_at)| MeSecret {
@@ -403,6 +437,24 @@ pub async fn me(agent: Agent, State(state): State<AppState>) -> ApiResult<Json<M
 /// Every project and the names of its secrets, with what the agent may use now, so that it can
 /// pick what to ask for. Never a value, nor a file name (it can say more than the kind).
 pub async fn catalog(agent: Agent, State(state): State<AppState>) -> ApiResult<Json<Catalog>> {
+    if !permissions(&state.db, &agent.id)
+        .await?
+        .iter()
+        .any(|p| p == KEYS_LIST)
+    {
+        audit(
+            &state.db,
+            &format!("agent:{}", agent.id),
+            "agent.catalog",
+            None,
+            None,
+            false,
+        )
+        .await?;
+        return Err(ApiError::Denied(format!(
+            "this agent may not list keys (permission {KEYS_LIST}); ask the owner for the key name, or to create an agent with this permission"
+        )));
+    }
     let t = now();
     let projects: Vec<(String, String)> = sqlx::query_as("SELECT id, name FROM projects")
         .fetch_all(&state.db)
@@ -484,4 +536,14 @@ pub async fn catalog(agent: Agent, State(state): State<AppState>) -> ApiResult<J
     )
     .await?;
     Ok(Json(Catalog { projects: out }))
+}
+
+async fn permissions(db: &crate::db::Db, agent_id: &str) -> ApiResult<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT permission FROM agent_permissions WHERE agent_id = $1 ORDER BY permission",
+    )
+    .bind(agent_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|(p,)| p).collect())
 }

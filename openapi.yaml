@@ -242,6 +242,10 @@ components:
           type: array
           description: May be empty; the agent then asks for access with access requests.
           items: { type: string, description: Project id. }
+        permissions:
+          type: array
+          items: { $ref: '#/components/schemas/AgentPermission' }
+          description: Optional abilities. Absent means none.
         ttl_secs:
           type: [integer, 'null']
           format: int64
@@ -275,10 +279,19 @@ components:
         expires_at:
           $ref: '#/components/schemas/Timestamp'
           description: When the grant ends. Always set; such grants are never permanent.
+    AgentPermission:
+      type: string
+      enum: [keys.list]
+      description: |
+        `keys.list`: list every project and the names of its secrets (`GET /v1/agent/catalog`),
+        never a value.
     AgentInfo:
       type: object
-      required: [id, name, projects, grants, secret_grants, created_at, expires_at, revoked_at]
+      required: [id, name, projects, grants, secret_grants, permissions, created_at, expires_at, revoked_at]
       properties:
+        permissions:
+          type: array
+          items: { $ref: '#/components/schemas/AgentPermission' }
         id: { type: string }
         name: { type: string }
         projects:
@@ -335,10 +348,13 @@ components:
           description: File secrets, by name. Always present, possibly empty.
     Me:
       type: object
-      required: [id, name, projects, secrets]
+      required: [id, name, permissions, projects, secrets]
       properties:
         id: { type: string }
         name: { type: string }
+        permissions:
+          type: array
+          items: { $ref: '#/components/schemas/AgentPermission' }
         projects:
           type: array
           description: Projects the agent may use now, sorted by name. Never any secret.
@@ -985,6 +1001,11 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Catalog' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: The agent lacks the `keys.list` permission.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '500': { $ref: '#/components/responses/Internal' }
 
   /v1/agent/access-requests:

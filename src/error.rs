@@ -9,6 +9,9 @@ pub enum ApiError {
     Unauthorized,
     #[error("forbidden")]
     Forbidden,
+    /// A 403 that says why, for an agent missing a permission.
+    #[error("{0}")]
+    Denied(String),
     #[error("not found")]
     NotFound,
     #[error("vault is locked")]
@@ -31,7 +34,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = match &self {
             ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
-            ApiError::Forbidden => StatusCode::FORBIDDEN,
+            ApiError::Forbidden | ApiError::Denied(_) => StatusCode::FORBIDDEN,
             ApiError::NotFound => StatusCode::NOT_FOUND,
             ApiError::Locked => StatusCode::LOCKED,
             ApiError::AlreadyInitialized | ApiError::Conflict(_) => StatusCode::CONFLICT,
