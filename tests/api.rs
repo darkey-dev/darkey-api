@@ -1745,3 +1745,27 @@ async fn access_request_validation_and_limits() {
         StatusCode::CONFLICT
     );
 }
+
+#[tokio::test]
+async fn agent_without_projects_works_through_requests() {
+    let (api, owner, billing, _) = setup().await;
+    let (_, token) = agent_for(&api, &owner, &[]).await;
+    let (s, me) = api
+        .call("GET", "/v1/agent/me", Some(&token), Value::Null)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(me["projects"], json!([]));
+    let (s, _) = resolve(&api, &token, json!({ "project": billing })).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, c) = request_access(
+        &api,
+        &token,
+        json!({ "project": billing, "reason": "deploy the website" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let id = c["id"].as_str().unwrap().to_owned();
+    assert_eq!(decide(&api, &owner, &id, "approve").await, StatusCode::OK);
+    let (s, _) = resolve(&api, &token, json!({ "project": billing })).await;
+    assert_eq!(s, StatusCode::OK);
+}

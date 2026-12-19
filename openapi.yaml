@@ -240,7 +240,7 @@ components:
         name: { type: string, minLength: 1 }
         projects:
           type: array
-          minItems: 1
+          description: May be empty; the agent then asks for access with access requests.
           items: { type: string, description: Project id. }
         ttl_secs:
           type: [integer, 'null']

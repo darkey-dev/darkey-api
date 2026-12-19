@@ -121,11 +121,6 @@ pub async fn create(
     if req.name.trim().is_empty() {
         return Err(ApiError::BadRequest("name is required".into()));
     }
-    if req.projects.is_empty() {
-        return Err(ApiError::BadRequest(
-            "an agent needs at least one project".into(),
-        ));
-    }
     if req.ttl_secs.is_some_and(|t| t <= 0) {
         return Err(ApiError::BadRequest("ttl_secs must be positive".into()));
     }
