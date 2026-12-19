@@ -365,6 +365,41 @@ components:
               project_name: { type: string }
               name: { $ref: '#/components/schemas/SecretName' }
               expires_at: { $ref: '#/components/schemas/Timestamp' }
+    Catalog:
+      type: object
+      required: [projects]
+      properties:
+        projects:
+          type: array
+          items:
+            type: object
+            required: [id, name, access, expires_at, secrets]
+            properties:
+              id: { type: string }
+              name: { type: string }
+              access:
+                type: string
+                enum: [project, keys, none]
+                description: |
+                  `project`: every secret of it; `keys`: some secrets granted one by one;
+                  `none`: ask with an access request.
+              expires_at:
+                type: [integer, 'null']
+                format: int64
+                description: When the whole-project access ends; `null` when permanent or absent.
+              secrets:
+                type: array
+                items:
+                  type: object
+                  required: [name, kind, access, expires_at]
+                  properties:
+                    name: { $ref: '#/components/schemas/SecretName' }
+                    kind: { $ref: '#/components/schemas/SecretKind' }
+                    access: { type: boolean, description: Whether the agent may use it now. }
+                    expires_at:
+                      type: [integer, 'null']
+                      format: int64
+                      description: When a single-secret grant ends; `null` without one.
     AccessRequestStatus:
       type: string
       enum: [pending, approved, denied, expired]
@@ -922,6 +957,24 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Me' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/agent/catalog:
+    get:
+      tags: [agents]
+      operationId: agentCatalog
+      summary: Every project and the names of its secrets, with the ones the agent may use now. No values.
+      description: |
+        Lets an agent find the exact project and secret name to ask for, instead of the owner
+        spelling them out. Names and kinds only, never a value. Audited as `agent.catalog`.
+      security: [{ agent: [] }]
+      responses:
+        '200':
+          description: The projects, sorted by name, each with its secrets sorted by name.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Catalog' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '500': { $ref: '#/components/responses/Internal' }
 

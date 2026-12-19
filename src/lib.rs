@@ -49,6 +49,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/agents/{id}", delete(agents::revoke))
         .route("/v1/agent/resolve", post(agents::resolve))
         .route("/v1/agent/me", get(agents::me))
+        .route("/v1/agent/catalog", get(agents::catalog))
         .route("/v1/agent/access-requests", post(access::create))
         .route("/v1/agent/access-requests/{id}", get(access::get_for_agent))
         .route("/v1/access-requests", get(access::list))

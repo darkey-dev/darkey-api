@@ -1769,3 +1769,49 @@ async fn agent_without_projects_works_through_requests() {
     let (s, _) = resolve(&api, &token, json!({ "project": billing })).await;
     assert_eq!(s, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn catalog_lists_every_secret_name_with_access_and_no_value() {
+    let (api, owner, billing, other, _, token) = access_setup().await;
+
+    let (s, c) = api
+        .call("GET", "/v1/agent/catalog", Some(&token), Value::Null)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        c,
+        json!({ "projects": [
+            { "id": billing, "name": "billing", "access": "project", "expires_at": null, "secrets": [
+                { "name": "STRIPE_KEY", "kind": "text", "access": true, "expires_at": null }
+            ] },
+            { "id": other, "name": "other", "access": "none", "expires_at": null, "secrets": [
+                { "name": "OTHER_KEY", "kind": "text", "access": false, "expires_at": null },
+                { "name": "OTHER_TWO", "kind": "text", "access": false, "expires_at": null }
+            ] }
+        ] })
+    );
+    let text = c.to_string();
+    assert!(!text.contains("sk_live_abc") && !text.contains("o_secret") && !text.contains("o_two"));
+
+    let (_, r) = request_access(
+        &api,
+        &token,
+        json!({ "project": other, "secret": "OTHER_KEY", "reason": "test" }),
+    )
+    .await;
+    let id = r["id"].as_str().unwrap().to_owned();
+    assert_eq!(decide(&api, &owner, &id, "approve").await, StatusCode::OK);
+    let (_, c) = api
+        .call("GET", "/v1/agent/catalog", Some(&token), Value::Null)
+        .await;
+    let other_project = &c["projects"][1];
+    assert_eq!(other_project["access"], "keys");
+    assert_eq!(other_project["secrets"][0]["access"], true);
+    assert!(other_project["secrets"][0]["expires_at"].is_i64());
+    assert_eq!(other_project["secrets"][1]["access"], false);
+
+    let (s, _) = api
+        .call("GET", "/v1/agent/catalog", Some(&owner), Value::Null)
+        .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "agents only");
+}

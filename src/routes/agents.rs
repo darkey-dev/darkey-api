@@ -104,6 +104,32 @@ pub struct MeSecret {
 }
 
 #[derive(Serialize)]
+pub struct CatalogSecret {
+    name: String,
+    kind: String,
+    /// Whether the agent may use this secret now, through its project or a grant of its own.
+    access: bool,
+    /// When a single-secret grant ends; `null` without one (no access, or access through the project).
+    expires_at: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct CatalogProject {
+    id: String,
+    name: String,
+    /// `project`: every secret of it; `keys`: some secrets granted one by one; `none`.
+    access: &'static str,
+    /// When the whole-project access ends; `null` when it is permanent or there is none.
+    expires_at: Option<i64>,
+    secrets: Vec<CatalogSecret>,
+}
+
+#[derive(Serialize)]
+pub struct Catalog {
+    projects: Vec<CatalogProject>,
+}
+
+#[derive(Serialize)]
 pub struct Me {
     id: String,
     name: String,
@@ -372,4 +398,77 @@ pub async fn me(agent: Agent, State(state): State<AppState>) -> ApiResult<Json<M
             })
             .collect(),
     }))
+}
+
+/// Every project and the names of its secrets, so that an agent can name the key it asks for.
+/// Names and kinds only, never a value; says which ones the agent may already use.
+pub async fn catalog(agent: Agent, State(state): State<AppState>) -> ApiResult<Json<Catalog>> {
+    let t = now();
+    let projects: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, name FROM projects ORDER BY name")
+            .fetch_all(&state.db)
+            .await?;
+    let secrets: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT project_id, name, kind FROM secrets ORDER BY name")
+            .fetch_all(&state.db)
+            .await?;
+    let whole: Vec<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT project_id, expires_at FROM agent_projects
+         WHERE agent_id = $1 AND (expires_at IS NULL OR expires_at > $2)",
+    )
+    .bind(&agent.id)
+    .bind(t)
+    .fetch_all(&state.db)
+    .await?;
+    let grants: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT project_id, secret_name, expires_at FROM agent_secret_grants
+         WHERE agent_id = $1 AND expires_at > $2",
+    )
+    .bind(&agent.id)
+    .bind(t)
+    .fetch_all(&state.db)
+    .await?;
+    let whole: BTreeMap<String, Option<i64>> = whole.into_iter().collect();
+    let grants: BTreeMap<(String, String), i64> = grants
+        .into_iter()
+        .map(|(project, name, until)| ((project, name), until))
+        .collect();
+
+    let projects = projects
+        .into_iter()
+        .map(|(id, name)| {
+            let project_access = whole.get(&id).copied();
+            let secrets: Vec<CatalogSecret> = secrets
+                .iter()
+                .filter(|(p, _, _)| *p == id)
+                .map(|(_, name, kind)| {
+                    let grant = grants.get(&(id.clone(), name.clone())).copied();
+                    CatalogSecret {
+                        name: name.clone(),
+                        kind: kind.clone(),
+                        access: project_access.is_some() || grant.is_some(),
+                        expires_at: if project_access.is_some() {
+                            None
+                        } else {
+                            grant
+                        },
+                    }
+                })
+                .collect();
+            let access = match project_access {
+                Some(_) => "project",
+                None if secrets.iter().any(|s| s.access) => "keys",
+                None => "none",
+            };
+            CatalogProject {
+                id,
+                name,
+                access,
+                expires_at: project_access.flatten(),
+                secrets,
+            }
+        })
+        .collect();
+    audit(&state.db, &agent.id, "agent.catalog", None, None, true).await?;
+    Ok(Json(Catalog { projects }))
 }
