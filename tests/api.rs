@@ -1770,6 +1770,153 @@ async fn agent_without_projects_works_through_requests() {
     assert_eq!(s, StatusCode::OK);
 }
 
+async fn catalog(api: &Api, token: &str) -> (StatusCode, Value) {
+    api.call("GET", "/v1/agent/catalog", Some(token), Value::Null)
+        .await
+}
+
+#[tokio::test]
+async fn catalog_lists_every_project_and_key_name_never_a_value() {
+    let (api, owner, billing, _) = setup().await;
+    let (_, global) = api
+        .call(
+            "POST",
+            "/v1/projects",
+            Some(&owner),
+            json!({ "name": "GLOBAL" }),
+        )
+        .await;
+    let global = global["id"].as_str().unwrap().to_owned();
+    put_file(
+        &api,
+        &owner,
+        &global,
+        "DOKPLOY_API_KEY",
+        json!({ "value": "dok_secret_value" }),
+    )
+    .await;
+    put_file(
+        &api,
+        &owner,
+        &global,
+        "APPLE_KEY",
+        json!({ "kind": "file", "filename": "AuthKey_SECRETNAME.p8", "content_b64": b64(P8.as_bytes()) }),
+    )
+    .await;
+    let (agent_id, token) = agent_for(&api, &owner, &[]).await;
+
+    // No project: every project and key name, nothing usable.
+    let (s, c) = catalog(&api, &token).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        c,
+        json!({ "projects": [
+            { "id": global, "name": "GLOBAL", "access": "none", "expires_at": null, "secrets": [
+                { "name": "APPLE_KEY", "kind": "file", "access": false, "expires_at": null },
+                { "name": "DOKPLOY_API_KEY", "kind": "text", "access": false, "expires_at": null },
+            ] },
+            { "id": billing, "name": "billing", "access": "none", "expires_at": null, "secrets": [
+                { "name": "STRIPE_KEY", "kind": "text", "access": false, "expires_at": null },
+            ] },
+        ] })
+    );
+    let text = c.to_string();
+    for leak in [
+        "dok_secret_value",
+        "sk_live_abc",
+        "AuthKey_SECRETNAME",
+        "PRIVATE KEY",
+        &b64(P8.as_bytes()),
+    ] {
+        assert!(!text.contains(leak), "{leak} in {text}");
+    }
+
+    // A key grant: partial, that key only.
+    let (s, r) = request_access(
+        &api,
+        &token,
+        json!({ "project": "GLOBAL", "secret": "DOKPLOY_API_KEY", "reason": "deploy" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let (s, a) = approve_with(
+        &api,
+        &owner,
+        r["id"].as_str().unwrap(),
+        json!({ "ttl_secs": 7200 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let key_until = a["granted_until"].as_i64().unwrap();
+    let (_, c) = catalog(&api, &token).await;
+    assert_eq!(c["projects"][0]["access"], "partial");
+    assert_eq!(c["projects"][0]["expires_at"], Value::Null);
+    assert_eq!(
+        c["projects"][0]["secrets"],
+        json!([
+            { "name": "APPLE_KEY", "kind": "file", "access": false, "expires_at": null },
+            { "name": "DOKPLOY_API_KEY", "kind": "text", "access": true, "expires_at": key_until },
+        ])
+    );
+    assert_eq!(c["projects"][1]["access"], "none");
+
+    // The whole project: full, every key.
+    let (_, r) = request_access(
+        &api,
+        &token,
+        json!({ "project": billing, "reason": "billing work" }),
+    )
+    .await;
+    let (_, a) = approve_with(
+        &api,
+        &owner,
+        r["id"].as_str().unwrap(),
+        json!({ "ttl_secs": 3600 }),
+    )
+    .await;
+    let project_until = a["granted_until"].as_i64().unwrap();
+    let (_, c) = catalog(&api, &token).await;
+    assert_eq!(
+        c["projects"][1],
+        json!({ "id": billing, "name": "billing", "access": "full", "expires_at": project_until, "secrets": [
+            { "name": "STRIPE_KEY", "kind": "text", "access": true, "expires_at": project_until },
+        ] })
+    );
+
+    // Permanent scope: full, no end.
+    let (_, permanent) = agent_for(&api, &owner, &[&billing]).await;
+    let (_, c) = catalog(&api, &permanent).await;
+    assert_eq!(c["projects"][1]["access"], "full");
+    assert_eq!(c["projects"][1]["expires_at"], Value::Null);
+    assert_eq!(c["projects"][1]["secrets"][0]["access"], true);
+    assert_eq!(c["projects"][1]["secrets"][0]["expires_at"], Value::Null);
+
+    // Audited, without values.
+    let (_, log) = api
+        .call("GET", "/v1/audit", Some(&owner), Value::Null)
+        .await;
+    let entry = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["action"] == "agent.catalog" && e["actor"] == format!("agent:{agent_id}"))
+        .expect("agent.catalog audited");
+    assert_eq!(entry["allowed"], true);
+
+    // Revoked: 401.
+    let (s, _) = api
+        .call(
+            "DELETE",
+            &format!("/v1/agents/{agent_id}"),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = catalog(&api, &token).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn catalog_lists_every_secret_name_with_access_and_no_value() {
     let (api, owner, billing, other, _, token) = access_setup().await;
@@ -1781,7 +1928,7 @@ async fn catalog_lists_every_secret_name_with_access_and_no_value() {
     assert_eq!(
         c,
         json!({ "projects": [
-            { "id": billing, "name": "billing", "access": "project", "expires_at": null, "secrets": [
+            { "id": billing, "name": "billing", "access": "full", "expires_at": null, "secrets": [
                 { "name": "STRIPE_KEY", "kind": "text", "access": true, "expires_at": null }
             ] },
             { "id": other, "name": "other", "access": "none", "expires_at": null, "secrets": [
@@ -1805,7 +1952,7 @@ async fn catalog_lists_every_secret_name_with_access_and_no_value() {
         .call("GET", "/v1/agent/catalog", Some(&token), Value::Null)
         .await;
     let other_project = &c["projects"][1];
-    assert_eq!(other_project["access"], "keys");
+    assert_eq!(other_project["access"], "partial");
     assert_eq!(other_project["secrets"][0]["access"], true);
     assert!(other_project["secrets"][0]["expires_at"].is_i64());
     assert_eq!(other_project["secrets"][1]["access"], false);

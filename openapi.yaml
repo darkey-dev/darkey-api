@@ -371,6 +371,7 @@ components:
       properties:
         projects:
           type: array
+          description: Every project, sorted by name.
           items:
             type: object
             required: [id, name, access, expires_at, secrets]
@@ -379,27 +380,33 @@ components:
               name: { type: string }
               access:
                 type: string
-                enum: [project, keys, none]
+                enum: [full, partial, none]
                 description: |
-                  `project`: every secret of it; `keys`: some secrets granted one by one;
-                  `none`: ask with an access request.
+                  `full`: the whole project (in scope, or a valid whole-project grant);
+                  `partial`: some secrets granted one by one, still valid; `none`: nothing yet.
               expires_at:
                 type: [integer, 'null']
                 format: int64
-                description: When the whole-project access ends; `null` when permanent or absent.
+                description: |
+                  When whole-project access ends; `null` when permanent, or when `access` is not
+                  `full`.
               secrets:
                 type: array
+                description: The project's secrets, sorted by name. Never a value.
                 items:
                   type: object
                   required: [name, kind, access, expires_at]
                   properties:
                     name: { $ref: '#/components/schemas/SecretName' }
                     kind: { $ref: '#/components/schemas/SecretKind' }
-                    access: { type: boolean, description: Whether the agent may use it now. }
+                    access:
+                      type: boolean
+                      description: Whether the agent may use this secret now.
                     expires_at:
                       type: [integer, 'null']
                       format: int64
-                      description: When a single-secret grant ends; `null` without one.
+                      description: |
+                        When that access ends; `null` when permanent, or without access.
     AccessRequestStatus:
       type: string
       enum: [pending, approved, denied, expired]
@@ -964,14 +971,16 @@ paths:
     get:
       tags: [agents]
       operationId: agentCatalog
-      summary: Every project and the names of its secrets, with the ones the agent may use now. No values.
+      summary: Every project and the names of its secrets, with what the agent may use now.
       description: |
-        Lets an agent find the exact project and secret name to ask for, instead of the owner
-        spelling them out. Names and kinds only, never a value. Audited as `agent.catalog`.
+        For an agent to find the exact project and secret names to ask for in an access
+        request. Lists every project of the vault, including those the agent cannot use, sorted
+        by name, each with its secrets sorted by name. Names and kinds only: never a value, a
+        file name, a size or a date. Audited as `agent.catalog`.
       security: [{ agent: [] }]
       responses:
         '200':
-          description: The projects, sorted by name, each with its secrets sorted by name.
+          description: The catalog.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Catalog' }

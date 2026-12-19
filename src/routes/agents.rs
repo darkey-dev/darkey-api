@@ -107,9 +107,9 @@ pub struct MeSecret {
 pub struct CatalogSecret {
     name: String,
     kind: String,
-    /// Whether the agent may use this secret now, through its project or a grant of its own.
+    /// Whether the agent may use this secret now (whole project, or a grant on it).
     access: bool,
-    /// When a single-secret grant ends; `null` without one (no access, or access through the project).
+    /// When that access ends; `None` when permanent or without access.
     expires_at: Option<i64>,
 }
 
@@ -117,9 +117,9 @@ pub struct CatalogSecret {
 pub struct CatalogProject {
     id: String,
     name: String,
-    /// `project`: every secret of it; `keys`: some secrets granted one by one; `none`.
+    /// `full` (whole project), `partial` (some keys granted one by one) or `none`.
     access: &'static str,
-    /// When the whole-project access ends; `null` when it is permanent or there is none.
+    /// When whole-project access ends; `None` when permanent or not `full`.
     expires_at: Option<i64>,
     secrets: Vec<CatalogSecret>,
 }
@@ -400,75 +400,88 @@ pub async fn me(agent: Agent, State(state): State<AppState>) -> ApiResult<Json<M
     }))
 }
 
-/// Every project and the names of its secrets, so that an agent can name the key it asks for.
-/// Names and kinds only, never a value; says which ones the agent may already use.
+/// Every project and the names of its secrets, with what the agent may use now, so that it can
+/// pick what to ask for. Never a value, nor a file name (it can say more than the kind).
 pub async fn catalog(agent: Agent, State(state): State<AppState>) -> ApiResult<Json<Catalog>> {
     let t = now();
-    let projects: Vec<(String, String)> =
-        sqlx::query_as("SELECT id, name FROM projects ORDER BY name")
-            .fetch_all(&state.db)
-            .await?;
+    let projects: Vec<(String, String)> = sqlx::query_as("SELECT id, name FROM projects")
+        .fetch_all(&state.db)
+        .await?;
     let secrets: Vec<(String, String, String)> =
-        sqlx::query_as("SELECT project_id, name, kind FROM secrets ORDER BY name")
+        sqlx::query_as("SELECT project_id, name, kind FROM secrets")
             .fetch_all(&state.db)
             .await?;
-    let whole: Vec<(String, Option<i64>)> = sqlx::query_as(
+    let scoped: BTreeMap<String, Option<i64>> = sqlx::query_as(
         "SELECT project_id, expires_at FROM agent_projects
          WHERE agent_id = $1 AND (expires_at IS NULL OR expires_at > $2)",
     )
     .bind(&agent.id)
     .bind(t)
     .fetch_all(&state.db)
-    .await?;
-    let grants: Vec<(String, String, i64)> = sqlx::query_as(
+    .await?
+    .into_iter()
+    .collect();
+    let granted: BTreeMap<(String, String), i64> = sqlx::query_as(
         "SELECT project_id, secret_name, expires_at FROM agent_secret_grants
          WHERE agent_id = $1 AND expires_at > $2",
     )
     .bind(&agent.id)
     .bind(t)
     .fetch_all(&state.db)
-    .await?;
-    let whole: BTreeMap<String, Option<i64>> = whole.into_iter().collect();
-    let grants: BTreeMap<(String, String), i64> = grants
-        .into_iter()
-        .map(|(project, name, until)| ((project, name), until))
-        .collect();
+    .await?
+    .into_iter()
+    .map(|(p, s, e): (String, String, i64)| ((p, s), e))
+    .collect();
 
-    let projects = projects
+    let mut out: Vec<CatalogProject> = projects
         .into_iter()
         .map(|(id, name)| {
-            let project_access = whole.get(&id).copied();
-            let secrets: Vec<CatalogSecret> = secrets
+            let full = scoped.get(&id).copied();
+            let mut keys: Vec<CatalogSecret> = secrets
                 .iter()
                 .filter(|(p, _, _)| *p == id)
-                .map(|(_, name, kind)| {
-                    let grant = grants.get(&(id.clone(), name.clone())).copied();
+                .map(|(_, secret, kind)| {
+                    let grant = granted.get(&(id.clone(), secret.clone())).copied();
                     CatalogSecret {
-                        name: name.clone(),
+                        name: secret.clone(),
                         kind: kind.clone(),
-                        access: project_access.is_some() || grant.is_some(),
-                        expires_at: if project_access.is_some() {
-                            None
-                        } else {
-                            grant
+                        access: full.is_some() || grant.is_some(),
+                        // The later of the two ends; permanent project access has none.
+                        expires_at: match full {
+                            Some(None) => None,
+                            Some(Some(p)) => Some(grant.map_or(p, |g| g.max(p))),
+                            None => grant,
                         },
                     }
                 })
                 .collect();
-            let access = match project_access {
-                Some(_) => "project",
-                None if secrets.iter().any(|s| s.access) => "keys",
-                None => "none",
+            keys.sort_by(|a, b| a.name.cmp(&b.name));
+            let access = if full.is_some() {
+                "full"
+            } else if keys.iter().any(|k| k.access) {
+                "partial"
+            } else {
+                "none"
             };
             CatalogProject {
                 id,
                 name,
                 access,
-                expires_at: project_access.flatten(),
-                secrets,
+                expires_at: full.flatten(),
+                secrets: keys,
             }
         })
         .collect();
-    audit(&state.db, &agent.id, "agent.catalog", None, None, true).await?;
-    Ok(Json(Catalog { projects }))
+    // In Rust rather than SQL, so that SQLite and Postgres collations agree.
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    audit(
+        &state.db,
+        &format!("agent:{}", agent.id),
+        "agent.catalog",
+        None,
+        None,
+        true,
+    )
+    .await?;
+    Ok(Json(Catalog { projects: out }))
 }
