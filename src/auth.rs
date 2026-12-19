@@ -81,7 +81,8 @@ impl FromRequestParts<AppState> for Owner {
     }
 }
 
-/// An agent, authenticated by its long-lived token. Carries the projects it may use.
+/// An agent, authenticated by its long-lived token. Carries the projects it may use now:
+/// time-limited grants whose `expires_at` has passed are left out.
 pub struct Agent {
     pub id: String,
     pub projects: Vec<String>,
@@ -103,11 +104,14 @@ impl FromRequestParts<AppState> for Agent {
         if revoked_at.is_some() || expires_at.is_some_and(|e| e <= now()) {
             return Err(ApiError::Unauthorized);
         }
-        let projects: Vec<(String,)> =
-            sqlx::query_as("SELECT project_id FROM agent_projects WHERE agent_id = $1")
-                .bind(&id)
-                .fetch_all(&state.db)
-                .await?;
+        let projects: Vec<(String,)> = sqlx::query_as(
+            "SELECT project_id FROM agent_projects
+             WHERE agent_id = $1 AND (expires_at IS NULL OR expires_at > $2)",
+        )
+        .bind(&id)
+        .bind(now())
+        .fetch_all(&state.db)
+        .await?;
         Ok(Agent {
             id,
             projects: projects.into_iter().map(|(p,)| p).collect(),

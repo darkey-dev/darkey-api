@@ -10,6 +10,8 @@ pub mod tls;
 pub mod util;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::handler::Handler;
 use axum::http::header;
 use axum::routing::{delete, get, post, put};
 
@@ -20,7 +22,7 @@ pub use state::AppState;
 pub const OPENAPI_YAML: &str = include_str!("../openapi.yaml");
 
 pub fn router(state: AppState) -> Router {
-    use routes::{agents, audit, projects, vault};
+    use routes::{access, agents, audit, projects, vault};
     Router::new()
         .route("/v1/health", get(|| async { "ok" }))
         .route(
@@ -39,12 +41,19 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/projects/{id}/secrets/{name}",
             get(projects::get_secret)
-                .put(projects::put_secret)
+                // Room for a base64 file larger than the 1 MiB limit, so that it gets a clear 400.
+                .put(projects::put_secret.layer(DefaultBodyLimit::max(4 * 1024 * 1024)))
                 .delete(projects::delete_secret),
         )
         .route("/v1/agents", get(agents::list).post(agents::create))
         .route("/v1/agents/{id}", delete(agents::revoke))
         .route("/v1/agent/resolve", post(agents::resolve))
+        .route("/v1/agent/me", get(agents::me))
+        .route("/v1/agent/access-requests", post(access::create))
+        .route("/v1/agent/access-requests/{id}", get(access::get_for_agent))
+        .route("/v1/access-requests", get(access::list))
+        .route("/v1/access-requests/{id}/approve", post(access::approve))
+        .route("/v1/access-requests/{id}/deny", post(access::deny))
         .route("/v1/audit", get(audit::list))
         .with_state(state)
 }

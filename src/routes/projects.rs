@@ -1,12 +1,14 @@
 use axum::Json;
 use axum::extract::{Path, State};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use darkey_core::{ProjectKey, Sealed};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::Owner;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::util::{audit, now, valid_secret_name};
+use crate::util::{MAX_FILE_SIZE, audit, now, valid_filename, valid_secret_name};
 
 #[derive(Serialize)]
 pub struct Project {
@@ -21,22 +23,103 @@ pub struct CreateProject {
     name: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, sqlx::FromRow)]
 pub struct SecretMeta {
     name: String,
+    kind: String,
+    filename: Option<String>,
+    size: Option<i64>,
     created_at: i64,
     updated_at: i64,
 }
 
+/// `{value}` (text) or `{kind: "file", filename, content_b64}`.
 #[derive(Deserialize)]
 pub struct PutSecret {
-    value: String,
+    #[serde(default)]
+    kind: Option<String>,
+    value: Option<String>,
+    filename: Option<String>,
+    content_b64: Option<String>,
 }
 
 #[derive(Serialize)]
-pub struct SecretValue {
-    name: String,
-    value: String,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SecretValue {
+    Text {
+        name: String,
+        value: String,
+    },
+    File {
+        name: String,
+        filename: String,
+        content_b64: String,
+    },
+}
+
+/// What gets sealed, and the columns stored next to it.
+struct NewSecret {
+    kind: &'static str,
+    /// For files, the standard base64 of the bytes.
+    plaintext: String,
+    filename: Option<String>,
+    size: Option<i64>,
+}
+
+impl PutSecret {
+    fn into_new_secret(self) -> ApiResult<NewSecret> {
+        match self.kind.as_deref().unwrap_or("text") {
+            "text" => {
+                let value = self
+                    .value
+                    .ok_or_else(|| ApiError::BadRequest("value is required".into()))?;
+                Ok(NewSecret {
+                    kind: "text",
+                    plaintext: value,
+                    filename: None,
+                    size: None,
+                })
+            }
+            "file" => {
+                let (Some(filename), Some(content_b64)) = (self.filename, self.content_b64) else {
+                    return Err(ApiError::BadRequest(
+                        "a file secret needs filename and content_b64".into(),
+                    ));
+                };
+                if !valid_filename(&filename) {
+                    return Err(ApiError::BadRequest(
+                        "filename must be 1 to 255 characters, without /, \\, control characters, . or ..".into(),
+                    ));
+                }
+                // Checked before decoding, so an oversized upload is never decoded.
+                if content_b64.len() > MAX_FILE_SIZE.div_ceil(3) * 4 {
+                    return Err(file_too_large());
+                }
+                let bytes = STANDARD.decode(content_b64.as_bytes()).map_err(|_| {
+                    ApiError::BadRequest(
+                        "content_b64 is not valid base64 (standard, padded)".into(),
+                    )
+                })?;
+                if bytes.len() > MAX_FILE_SIZE {
+                    return Err(file_too_large());
+                }
+                Ok(NewSecret {
+                    kind: "file",
+                    // Re-encoded so that the stored form is canonical.
+                    plaintext: STANDARD.encode(&bytes),
+                    filename: Some(filename),
+                    size: Some(bytes.len() as i64),
+                })
+            }
+            _ => Err(ApiError::BadRequest(
+                "kind must be \"text\" or \"file\"".into(),
+            )),
+        }
+    }
+}
+
+fn file_too_large() -> ApiError {
+    ApiError::BadRequest("file is too large: 1 MiB (1048576 bytes) at most".into())
 }
 
 pub(crate) async fn project_key(state: &AppState, project_id: &str) -> ApiResult<ProjectKey> {
@@ -166,21 +249,14 @@ pub async fn list_secrets(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<SecretMeta>>> {
-    let rows: Vec<(String, i64, i64)> = sqlx::query_as(
-        "SELECT name, created_at, updated_at FROM secrets WHERE project_id = $1 ORDER BY name",
+    let rows: Vec<SecretMeta> = sqlx::query_as(
+        "SELECT name, kind, filename, size, created_at, updated_at
+         FROM secrets WHERE project_id = $1 ORDER BY name",
     )
     .bind(&id)
     .fetch_all(&state.db)
     .await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|(name, created_at, updated_at)| SecretMeta {
-                name,
-                created_at,
-                updated_at,
-            })
-            .collect(),
-    ))
+    Ok(Json(rows))
 }
 
 pub async fn put_secret(
@@ -194,16 +270,22 @@ pub async fn put_secret(
             "secret names use A-Z, 0-9 and _, and do not start with a digit".into(),
         ));
     }
+    let secret = req.into_new_secret()?;
     let key = project_key(&state, &id).await?;
-    let sealed = serde_json::to_string(&key.encrypt_secret(&name, &req.value)?)?;
+    let sealed = serde_json::to_string(&key.encrypt_secret(&name, &secret.plaintext)?)?;
     let t = now();
     sqlx::query(
-        "INSERT INTO secrets (project_id, name, sealed, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (project_id, name) DO UPDATE SET sealed = excluded.sealed, updated_at = excluded.updated_at",
+        "INSERT INTO secrets (project_id, name, sealed, kind, filename, size, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (project_id, name) DO UPDATE SET sealed = excluded.sealed, kind = excluded.kind,
+             filename = excluded.filename, size = excluded.size, updated_at = excluded.updated_at",
     )
     .bind(&id)
     .bind(&name)
     .bind(sealed)
+    .bind(secret.kind)
+    .bind(secret.filename)
+    .bind(secret.size)
     .bind(t)
     .bind(t)
     .execute(&state.db)
@@ -226,13 +308,15 @@ pub async fn get_secret(
     State(state): State<AppState>,
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult<Json<SecretValue>> {
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT sealed FROM secrets WHERE project_id = $1 AND name = $2")
-            .bind(&id)
-            .bind(&name)
-            .fetch_optional(&state.db)
-            .await?;
-    let sealed: Sealed = serde_json::from_str(&row.ok_or(ApiError::NotFound)?.0)?;
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT sealed, kind, filename FROM secrets WHERE project_id = $1 AND name = $2",
+    )
+    .bind(&id)
+    .bind(&name)
+    .fetch_optional(&state.db)
+    .await?;
+    let (sealed, kind, filename) = row.ok_or(ApiError::NotFound)?;
+    let sealed: Sealed = serde_json::from_str(&sealed)?;
     let value = project_key(&state, &id)
         .await?
         .decrypt_secret(&name, &sealed)?;
@@ -245,9 +329,14 @@ pub async fn get_secret(
         true,
     )
     .await?;
-    Ok(Json(SecretValue {
-        name,
-        value: value.as_str().to_owned(),
+    let value = value.as_str().to_owned();
+    Ok(Json(match (kind.as_str(), filename) {
+        ("file", Some(filename)) => SecretValue::File {
+            name,
+            filename,
+            content_b64: value,
+        },
+        _ => SecretValue::Text { name, value },
     }))
 }
 

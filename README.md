@@ -7,7 +7,7 @@ Serveur HTTPS de Darkey, en Rust (axum + rustls). Il tourne en local (embarqué 
 - **TLS 1.3 uniquement**, échange de clés hybride post-quantique **X25519MLKEM768** en priorité. Il n'y a pas de mode HTTP en clair.
 - Secrets chiffrés au repos avec `darkey-core` (XChaCha20-Poly1305, une clé par projet, clé maître protégée par Argon2id).
 - Le coffre démarre verrouillé : la clé maître n'est en mémoire qu'après `unlock`, et un redémarrage reverrouille tout.
-- Tokens d'agent limités à des projets, avec expiration et révocation. Seul leur hash SHA-256 est stocké.
+- Tokens d'agent limités à des projets, avec expiration et révocation. Seul leur hash SHA-256 est stocké. Un accès à un projet peut lui-même être temporaire (voir les demandes d'accès) : passé son échéance, il ne compte plus.
 - Journal d'audit de chaque accès, sans jamais la valeur des secrets.
 - Protection contre la force brute sur `/v1/vault/unlock` et `/v1/vault/init` : chaque tentative compte comme un échec tant qu'elle n'a pas réussi. Au-delà de 5 échecs par client (une adresse IPv4, ou un /64 en IPv6), chaque nouvel échec double l'attente, jusqu'à 15 min ; au-delà de 20 échecs tous clients confondus, jusqu'à 1 min (assez pour ralentir une attaque distribuée, trop peu pour bloquer le propriétaire). Réponse `429` avec l'en-tête `Retry-After`. Compteurs en mémoire, remis à zéro par un succès ou après 1 h sans tentative.
 
@@ -60,12 +60,38 @@ La spec complète (routes, authentification, corps, codes d'erreur) est dans [`o
 | GET / POST | `/v1/projects` | propriétaire | Liste / crée un projet `{name}` |
 | DELETE | `/v1/projects/{id}` | propriétaire | Supprime le projet et ses secrets |
 | POST | `/v1/projects/{id}/rotate` | propriétaire | Nouvelle clé de projet, secrets re-chiffrés |
-| GET | `/v1/projects/{id}/secrets` | propriétaire | Noms et dates, sans valeurs |
-| GET / PUT / DELETE | `/v1/projects/{id}/secrets/{NAME}` | propriétaire | Lire / écrire `{value}` / supprimer |
-| GET / POST | `/v1/agents` | propriétaire | Liste / crée `{name, projects, ttl_secs?}` → token d'agent (affiché une seule fois) |
+| GET | `/v1/projects/{id}/secrets` | propriétaire | Noms, type (`kind`), nom de fichier, taille et dates, sans valeurs |
+| GET / PUT / DELETE | `/v1/projects/{id}/secrets/{NAME}` | propriétaire | Lire / écrire `{value}` ou `{kind: "file", filename, content_b64}` / supprimer |
+| GET / POST | `/v1/agents` | propriétaire | Liste (avec `grants` : échéance de chaque accès) / crée `{name, projects, ttl_secs?}` → token d'agent (affiché une seule fois) |
 | DELETE | `/v1/agents/{id}` | propriétaire | Révoque |
-| POST | `/v1/agent/resolve` | agent | `{project, names?}` → secrets, pour la CLI qui les injecte |
+| POST | `/v1/agent/resolve` | agent | `{project, names?}` → `{secrets, files}`, pour la CLI qui les injecte |
+| GET | `/v1/agent/me` | agent | L'agent et les projets qu'il peut utiliser maintenant (noms, échéances), jamais de secret |
+| POST | `/v1/agent/access-requests` | agent | `{project, reason, ttl_secs?}` → `202 {id, status, expires_at}` |
+| GET | `/v1/agent/access-requests/{id}` | agent | `{id, status, project_id, granted_until}` ; seul l'agent demandeur peut la lire |
+| GET | `/v1/access-requests` | propriétaire | `?status=pending` : demandes en attente, les plus anciennes d'abord |
+| POST | `/v1/access-requests/{id}/approve` | propriétaire | Accorde l'accès pour `ttl_secs` |
+| POST | `/v1/access-requests/{id}/deny` | propriétaire | Refuse |
 | GET | `/v1/audit` | propriétaire | `?limit=&before_id=` |
+
+### Secrets fichiers
+
+Un secret est soit un texte (`kind: "text"`, par défaut), soit un fichier (`kind: "file"`) : clé `.p8` d'Apple, certificat `.p12`, `.pem`, clé privée… Le fichier est envoyé en base64 standard (avec `=`), puis cette chaîne est chiffrée comme un secret texte. Limites : 1 Mio une fois décodé, nom de fichier de 1 à 255 caractères, sans `/`, `\`, caractère de contrôle, ni `.` / `..`. Au-delà, ou en base64 invalide, réponse `400`.
+
+- `PUT /v1/projects/{id}/secrets/APPLE_KEY` avec `{"kind": "file", "filename": "AuthKey_ABC123.p8", "content_b64": "…"}`.
+- La lecture par le propriétaire renvoie `{"name", "kind": "file", "filename", "content_b64"}` (ou `{"name", "kind": "text", "value"}`).
+- `/v1/agent/resolve` renvoie les textes dans `secrets` (inchangé) et les fichiers dans `files` : `{"APPLE_KEY": {"filename", "content_b64"}}`, toujours présent. La CLI écrit chaque fichier dans un dossier temporaire privé et passe son chemin à l'agent.
+- La rotation de clé re-chiffre aussi les fichiers.
+
+### Demandes d'accès
+
+Un agent peut demander l'accès à un projet qui ne lui est pas ouvert (ou dont l'accès a expiré), avec une justification. Le propriétaire répond Oui ou Non, en général depuis la popup de l'app desktop.
+
+1. L'agent envoie `POST /v1/agent/access-requests` avec `{"project": "<id ou nom>", "reason": "…", "ttl_secs": 3600}`. La raison fait de 1 à 500 caractères après suppression des espaces autour, sans caractère de contrôle autre que le saut de ligne et la tabulation. `ttl_secs` (durée de l'accès s'il est accordé) va de 60 à 86 400, 3 600 par défaut. Réponse `202`. Projet inconnu : `404`. Accès déjà valide, ou demande déjà en attente pour ce projet : `409`. Plus de 3 demandes en attente pour cet agent : `429` avec `Retry-After`. Un agent révoqué ou expiré reçoit `401`.
+2. Le propriétaire voit la demande dans `GET /v1/access-requests?status=pending` (nom de l'agent, du projet, raison, durée, échéance). Il a 10 minutes pour répondre ; ensuite la demande passe à `expired`. La raison est écrite par l'agent : à afficher en texte brut.
+3. `approve` ouvre le projet à l'agent jusqu'à maintenant + `ttl_secs` (un accès permanent reste permanent). `deny` refuse. Une demande qui n'est plus en attente répond `409`.
+4. L'agent suit l'état avec `GET /v1/agent/access-requests/{id}` (`pending`, `approved`, `denied` ou `expired`, et `granted_until`).
+
+Journal d'audit : `access.request`, `access.approve`, `access.deny`. Les accès temporaires expirés ne comptent plus pour `/v1/agent/resolve`, `/v1/agent/me` ni `GET /v1/agents`.
 
 ## Tests
 

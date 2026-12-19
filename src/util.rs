@@ -39,3 +39,18 @@ pub fn valid_secret_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
         && name.len() <= 128
 }
+
+/// Largest file secret, decoded.
+pub const MAX_FILE_SIZE: usize = 1024 * 1024;
+
+/// Original name of a file secret. The CLI writes the file under this name, so it must stay a
+/// single path component: 1 to 255 characters, no `/`, `\`, control characters, `.` or `..`.
+pub fn valid_filename(name: &str) -> bool {
+    let len = name.chars().count();
+    (1..=255).contains(&len)
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c.is_control())
+}

@@ -37,10 +37,20 @@ struct AgentRow {
 }
 
 #[derive(Serialize)]
+pub struct Grant {
+    project_id: String,
+    /// `None` means permanent.
+    expires_at: Option<i64>,
+}
+
+#[derive(Serialize)]
 pub struct AgentInfo {
     id: String,
     name: String,
+    /// Projects the agent may use now (ids), as before grants could expire.
     projects: Vec<String>,
+    /// The same projects, with when each grant ends.
+    grants: Vec<Grant>,
     created_at: i64,
     expires_at: Option<i64>,
     revoked_at: Option<i64>,
@@ -55,8 +65,30 @@ pub struct ResolveRequest {
 }
 
 #[derive(Serialize)]
+pub struct ResolvedFile {
+    filename: String,
+    content_b64: String,
+}
+
+#[derive(Serialize)]
 pub struct ResolveResponse {
+    /// Text secrets only.
     secrets: BTreeMap<String, String>,
+    files: BTreeMap<String, ResolvedFile>,
+}
+
+#[derive(Serialize)]
+pub struct MeProject {
+    id: String,
+    name: String,
+    expires_at: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct Me {
+    id: String,
+    name: String,
+    projects: Vec<MeProject>,
 }
 
 pub async fn create(
@@ -129,15 +161,25 @@ pub async fn list(_: Owner, State(state): State<AppState>) -> ApiResult<Json<Vec
         revoked_at,
     } in rows
     {
-        let projects: Vec<(String,)> =
-            sqlx::query_as("SELECT project_id FROM agent_projects WHERE agent_id = $1")
-                .bind(&id)
-                .fetch_all(&state.db)
-                .await?;
+        let grants: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT project_id, expires_at FROM agent_projects
+             WHERE agent_id = $1 AND (expires_at IS NULL OR expires_at > $2) ORDER BY project_id",
+        )
+        .bind(&id)
+        .bind(now())
+        .fetch_all(&state.db)
+        .await?;
         out.push(AgentInfo {
             id,
             name,
-            projects: projects.into_iter().map(|(p,)| p).collect(),
+            projects: grants.iter().map(|(p, _)| p.clone()).collect(),
+            grants: grants
+                .into_iter()
+                .map(|(project_id, expires_at)| Grant {
+                    project_id,
+                    expires_at,
+                })
+                .collect(),
             created_at,
             expires_at,
             revoked_at,
@@ -186,13 +228,14 @@ pub async fn resolve(
         return Err(ApiError::Forbidden);
     }
     let key = project_key(&state, &req.project).await?;
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT name, sealed FROM secrets WHERE project_id = $1")
+    let rows: Vec<(String, String, String, Option<String>)> =
+        sqlx::query_as("SELECT name, sealed, kind, filename FROM secrets WHERE project_id = $1")
             .bind(&req.project)
             .fetch_all(&state.db)
             .await?;
     let mut secrets = BTreeMap::new();
-    for (name, sealed) in rows {
+    let mut files = BTreeMap::new();
+    for (name, sealed, kind, filename) in rows {
         if !req.names.is_empty() && !req.names.contains(&name) {
             continue;
         }
@@ -207,7 +250,51 @@ pub async fn resolve(
             true,
         )
         .await?;
-        secrets.insert(name, value.as_str().to_owned());
+        let value = value.as_str().to_owned();
+        match (kind.as_str(), filename) {
+            ("file", Some(filename)) => {
+                files.insert(
+                    name,
+                    ResolvedFile {
+                        filename,
+                        content_b64: value,
+                    },
+                );
+            }
+            _ => {
+                secrets.insert(name, value);
+            }
+        }
     }
-    Ok(Json(ResolveResponse { secrets }))
+    Ok(Json(ResolveResponse { secrets, files }))
+}
+
+/// What the agent may use now: project names and grant ends, never secrets.
+pub async fn me(agent: Agent, State(state): State<AppState>) -> ApiResult<Json<Me>> {
+    let (name,): (String,) = sqlx::query_as("SELECT name FROM agents WHERE id = $1")
+        .bind(&agent.id)
+        .fetch_one(&state.db)
+        .await?;
+    let rows: Vec<(String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT p.id, p.name, ap.expires_at FROM agent_projects ap
+         JOIN projects p ON p.id = ap.project_id
+         WHERE ap.agent_id = $1 AND (ap.expires_at IS NULL OR ap.expires_at > $2)
+         ORDER BY p.name",
+    )
+    .bind(&agent.id)
+    .bind(now())
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(Me {
+        id: agent.id,
+        name,
+        projects: rows
+            .into_iter()
+            .map(|(id, name, expires_at)| MeProject {
+                id,
+                name,
+                expires_at,
+            })
+            .collect(),
+    }))
 }

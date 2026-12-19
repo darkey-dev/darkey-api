@@ -12,6 +12,8 @@ use tower::ServiceExt;
 
 struct Api {
     app: Router,
+    /// For tests that move the clock: deadlines are rewritten in the database.
+    db: darkey_api::Db,
     _dir: tempfile::TempDir,
 }
 
@@ -40,8 +42,8 @@ impl Api {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db = test_db(dir.path()).await;
-        let app = router(AppState::new(db, KdfParams::INSECURE_FOR_TESTS));
-        Self { app, _dir: dir }
+        let app = router(AppState::new(db.clone(), KdfParams::INSECURE_FOR_TESTS));
+        Self { app, db, _dir: dir }
     }
 
     async fn call(
@@ -562,4 +564,835 @@ async fn openapi_is_served() {
     assert_eq!(res.headers()["content-type"], "application/yaml");
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(bytes, darkey_api::OPENAPI_YAML.as_bytes());
+}
+
+// ---- File secrets ----
+
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+const P8: &str = "-----BEGIN PRIVATE KEY-----\nMIGTAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBHkwdwIBAQQg\n-----END PRIVATE KEY-----\n";
+
+async fn put_file(api: &Api, owner: &str, project: &str, name: &str, body: Value) -> StatusCode {
+    api.call(
+        "PUT",
+        &format!("/v1/projects/{project}/secrets/{name}"),
+        Some(owner),
+        body,
+    )
+    .await
+    .0
+}
+
+async fn agent_for(api: &Api, owner: &str, projects: &[&str]) -> (String, String) {
+    let (s, a) = api
+        .call(
+            "POST",
+            "/v1/agents",
+            Some(owner),
+            json!({ "name": "claude", "projects": projects }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    (
+        a["id"].as_str().unwrap().to_owned(),
+        a["token"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn file_secret_upload_list_reveal_resolve() {
+    let (api, owner, billing, _) = setup().await;
+    let binary: Vec<u8> = (0..=255u8).cycle().take(3000).collect();
+    let s = put_file(
+        &api,
+        &owner,
+        &billing,
+        "APPLE_KEY",
+        json!({ "kind": "file", "filename": "AuthKey_ABC123.p8", "content_b64": b64(P8.as_bytes()) }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let s = put_file(
+        &api,
+        &owner,
+        &billing,
+        "APPLE_P12",
+        json!({ "kind": "file", "filename": "cert.p12", "content_b64": b64(&binary) }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, list) = api
+        .call(
+            "GET",
+            &format!("/v1/projects/{billing}/secrets"),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0]["name"], "APPLE_KEY");
+    assert_eq!(list[0]["kind"], "file");
+    assert_eq!(list[0]["filename"], "AuthKey_ABC123.p8");
+    assert_eq!(list[0]["size"], P8.len());
+    assert_eq!(list[1]["size"], 3000);
+    assert_eq!(list[2]["name"], "STRIPE_KEY");
+    assert_eq!(list[2]["kind"], "text");
+    assert_eq!(list[2]["filename"], Value::Null);
+    assert_eq!(list[2]["size"], Value::Null);
+    assert!(!Value::Array(list.clone()).to_string().contains("BEGIN"));
+
+    let (s, v) = api
+        .call(
+            "GET",
+            &format!("/v1/projects/{billing}/secrets/APPLE_KEY"),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        v,
+        json!({ "name": "APPLE_KEY", "kind": "file", "filename": "AuthKey_ABC123.p8", "content_b64": b64(P8.as_bytes()) })
+    );
+    let (_, v) = api
+        .call(
+            "GET",
+            &format!("/v1/projects/{billing}/secrets/STRIPE_KEY"),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        v,
+        json!({ "name": "STRIPE_KEY", "kind": "text", "value": "sk_live_abc" })
+    );
+
+    let (_, token) = agent_for(&api, &owner, &[&billing]).await;
+    let (s, r) = api
+        .call(
+            "POST",
+            "/v1/agent/resolve",
+            Some(&token),
+            json!({ "project": billing }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r["secrets"], json!({ "STRIPE_KEY": "sk_live_abc" }));
+    assert_eq!(
+        r["files"]["APPLE_KEY"],
+        json!({ "filename": "AuthKey_ABC123.p8", "content_b64": b64(P8.as_bytes()) })
+    );
+    assert_eq!(r["files"]["APPLE_P12"]["content_b64"], b64(&binary));
+
+    let (_, r) = api
+        .call(
+            "POST",
+            "/v1/agent/resolve",
+            Some(&token),
+            json!({ "project": billing, "names": ["STRIPE_KEY"] }),
+        )
+        .await;
+    assert_eq!(r["files"], json!({}), "files is always present");
+
+    // Replacing a file by text clears the file columns.
+    put_file(
+        &api,
+        &owner,
+        &billing,
+        "APPLE_P12",
+        json!({ "value": "plain" }),
+    )
+    .await;
+    let (_, list) = api
+        .call(
+            "GET",
+            &format!("/v1/projects/{billing}/secrets"),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(list[1]["kind"], "text");
+    assert_eq!(list[1]["filename"], Value::Null);
+    assert_eq!(list[1]["size"], Value::Null);
+
+    let (_, log) = api
+        .call("GET", "/v1/audit", Some(&owner), Value::Null)
+        .await;
+    let text = log.to_string();
+    assert!(!text.contains("BEGIN") && !text.contains(&b64(P8.as_bytes())));
+}
+
+#[tokio::test]
+async fn file_secret_limits_and_validation() {
+    let (api, owner, billing, _) = setup().await;
+    let max = vec![7u8; 1024 * 1024];
+    let s = put_file(
+        &api,
+        &owner,
+        &billing,
+        "BIG",
+        json!({ "kind": "file", "filename": "big.bin", "content_b64": b64(&max) }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "1 MiB is accepted");
+    let (s, body) = api
+        .call(
+            "PUT",
+            &format!("/v1/projects/{billing}/secrets/BIG"),
+            Some(&owner),
+            json!({ "kind": "file", "filename": "big.bin", "content_b64": b64(&[max.as_slice(), &[1]].concat()) }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "1 MiB + 1 byte");
+    assert!(body["error"].as_str().unwrap().contains("too large"));
+    let s = put_file(
+        &api,
+        &owner,
+        &billing,
+        "BIG",
+        json!({ "kind": "file", "filename": "big.bin", "content_b64": b64(&vec![0u8; 2 * 1024 * 1024]) }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "2 MiB still gets a JSON 400");
+
+    for bad in [
+        json!(""),
+        json!("a/b.p8"),
+        json!("a\\b.p8"),
+        json!("a\u{0}b"),
+        json!("a\nb"),
+        json!("."),
+        json!(".."),
+        json!("x".repeat(256)),
+    ] {
+        let s = put_file(
+            &api,
+            &owner,
+            &billing,
+            "F",
+            json!({ "kind": "file", "filename": bad, "content_b64": b64(b"x") }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let s = put_file(
+        &api,
+        &owner,
+        &billing,
+        "F",
+        json!({ "kind": "file", "filename": "é".repeat(255), "content_b64": b64(b"x") }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "255 characters is accepted");
+
+    for bad in [
+        json!({ "kind": "file", "filename": "a.p8", "content_b64": "not base64!" }),
+        json!({ "kind": "file", "filename": "a.p8", "content_b64": "eA" }),
+        json!({ "kind": "file", "filename": "a.p8" }),
+        json!({ "kind": "file", "content_b64": "eA==" }),
+        json!({ "kind": "folder", "value": "x" }),
+        json!({ "kind": "text" }),
+    ] {
+        let s = put_file(&api, &owner, &billing, "G", bad.clone()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn rotation_keeps_file_secrets() {
+    let (api, owner, billing, _) = setup().await;
+    put_file(
+        &api,
+        &owner,
+        &billing,
+        "APPLE_KEY",
+        json!({ "kind": "file", "filename": "AuthKey.p8", "content_b64": b64(P8.as_bytes()) }),
+    )
+    .await;
+    let (s, _) = api
+        .call(
+            "POST",
+            &format!("/v1/projects/{billing}/rotate"),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, v) = api
+        .call(
+            "GET",
+            &format!("/v1/projects/{billing}/secrets/APPLE_KEY"),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(v["content_b64"], b64(P8.as_bytes()));
+    assert_eq!(v["filename"], "AuthKey.p8");
+    let (_, token) = agent_for(&api, &owner, &[&billing]).await;
+    let (_, r) = api
+        .call(
+            "POST",
+            "/v1/agent/resolve",
+            Some(&token),
+            json!({ "project": billing }),
+        )
+        .await;
+    assert_eq!(r["files"]["APPLE_KEY"]["content_b64"], b64(P8.as_bytes()));
+}
+
+// ---- Access requests ----
+
+/// An owner, a `billing` project with STRIPE_KEY, an `other` project with OTHER_KEY, and an
+/// agent scoped to `billing` only.
+async fn access_setup() -> (Api, String, String, String, String, String) {
+    let (api, owner, billing, _) = setup().await;
+    let (_, other) = api
+        .call(
+            "POST",
+            "/v1/projects",
+            Some(&owner),
+            json!({ "name": "other" }),
+        )
+        .await;
+    let other = other["id"].as_str().unwrap().to_owned();
+    put_file(
+        &api,
+        &owner,
+        &other,
+        "OTHER_KEY",
+        json!({ "value": "o_secret" }),
+    )
+    .await;
+    let (agent_id, token) = agent_for(&api, &owner, &[&billing]).await;
+    (api, owner, billing, other, agent_id, token)
+}
+
+async fn request_access(api: &Api, token: &str, body: Value) -> (StatusCode, Value) {
+    api.call("POST", "/v1/agent/access-requests", Some(token), body)
+        .await
+}
+
+#[tokio::test]
+async fn access_request_approve_grants_time_limited_access() {
+    let (api, owner, billing, other, agent_id, token) = access_setup().await;
+
+    let (s, me) = api
+        .call("GET", "/v1/agent/me", Some(&token), Value::Null)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        me,
+        json!({ "id": agent_id, "name": "claude", "projects": [{ "id": billing, "name": "billing", "expires_at": null }] })
+    );
+
+    let (s, _) = api
+        .call(
+            "POST",
+            "/v1/agent/resolve",
+            Some(&token),
+            json!({ "project": other }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (s, created) = request_access(
+        &api,
+        &token,
+        json!({ "project": "other", "reason": "  Deploy the app:\n\tneeds OTHER_KEY  ", "ttl_secs": 120 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    assert_eq!(created["status"], "pending");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let expires_at = created["expires_at"].as_i64().unwrap();
+    assert_eq!(created.as_object().unwrap().len(), 3);
+
+    let (s, pending) = api
+        .call(
+            "GET",
+            "/v1/access-requests?status=pending",
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let pending = pending.as_array().unwrap();
+    assert_eq!(pending.len(), 1);
+    let p = &pending[0];
+    assert_eq!(p["id"], id.as_str());
+    assert_eq!(p["agent_id"], agent_id.as_str());
+    assert_eq!(p["agent_name"], "claude");
+    assert_eq!(p["project_id"], other.as_str());
+    assert_eq!(p["project_name"], "other");
+    assert_eq!(p["reason"], "Deploy the app:\n\tneeds OTHER_KEY");
+    assert_eq!(p["ttl_secs"], 120);
+    assert_eq!(p["status"], "pending");
+    assert_eq!(p["expires_at"], expires_at);
+    assert_eq!(
+        p["expires_at"].as_i64().unwrap() - p["created_at"].as_i64().unwrap(),
+        600
+    );
+
+    // Agent tokens cannot decide.
+    let (s, _) = api
+        .call(
+            "POST",
+            &format!("/v1/access-requests/{id}/approve"),
+            Some(&token),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (_, v) = api
+        .call(
+            "GET",
+            &format!("/v1/agent/access-requests/{id}"),
+            Some(&token),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        v,
+        json!({ "id": id, "status": "pending", "project_id": other, "granted_until": null })
+    );
+
+    let (s, _) = api
+        .call(
+            "POST",
+            &format!("/v1/access-requests/{id}/approve"),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = api
+        .call(
+            "POST",
+            &format!("/v1/access-requests/{id}/approve"),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "already approved");
+    let (s, _) = api
+        .call(
+            "POST",
+            &format!("/v1/access-requests/{id}/deny"),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    let (_, v) = api
+        .call(
+            "GET",
+            &format!("/v1/agent/access-requests/{id}"),
+            Some(&token),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(v["status"], "approved");
+    let until = v["granted_until"].as_i64().unwrap();
+    let t = darkey_api::util::now();
+    assert!((t + 115..=t + 120).contains(&until), "{until} vs {t}");
+
+    let (s, r) = api
+        .call(
+            "POST",
+            "/v1/agent/resolve",
+            Some(&token),
+            json!({ "project": other }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r["secrets"]["OTHER_KEY"], "o_secret");
+
+    let (_, me) = api
+        .call("GET", "/v1/agent/me", Some(&token), Value::Null)
+        .await;
+    assert_eq!(me["projects"].as_array().unwrap().len(), 2);
+    let (_, agents) = api
+        .call("GET", "/v1/agents", Some(&owner), Value::Null)
+        .await;
+    let projects = agents[0]["projects"].as_array().unwrap();
+    assert!(projects.contains(&json!(other)) && projects.contains(&json!(billing)));
+    let grant = agents[0]["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["project_id"] == other.as_str())
+        .unwrap();
+    assert_eq!(grant["expires_at"], until);
+
+    // Valid access now: a new request is a conflict.
+    let (s, _) = request_access(&api, &token, json!({ "project": other, "reason": "again" })).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    // The grant runs out.
+    sqlx::query("UPDATE agent_projects SET expires_at = $1 WHERE project_id = $2")
+        .bind(darkey_api::util::now() - 1)
+        .bind(&other)
+        .execute(&api.db)
+        .await
+        .unwrap();
+    let (s, _) = api
+        .call(
+            "POST",
+            "/v1/agent/resolve",
+            Some(&token),
+            json!({ "project": other }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "expired grant no longer resolves");
+    let (_, me) = api
+        .call("GET", "/v1/agent/me", Some(&token), Value::Null)
+        .await;
+    assert_eq!(me["projects"].as_array().unwrap().len(), 1);
+    let (_, agents) = api
+        .call("GET", "/v1/agents", Some(&owner), Value::Null)
+        .await;
+    assert_eq!(agents[0]["projects"], json!([billing]));
+    assert_eq!(
+        agents[0]["grants"],
+        json!([{ "project_id": billing, "expires_at": null }])
+    );
+
+    // And it can be renewed.
+    let (s, _) = request_access(&api, &token, json!({ "project": other, "reason": "renew" })).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+
+    let (_, log) = api
+        .call("GET", "/v1/audit", Some(&owner), Value::Null)
+        .await;
+    let actions: Vec<&str> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["action"].as_str().unwrap())
+        .collect();
+    assert!(actions.contains(&"access.request") && actions.contains(&"access.approve"));
+    assert!(!log.to_string().contains("o_secret"));
+}
+
+#[tokio::test]
+async fn approving_keeps_a_permanent_grant_permanent() {
+    let (api, owner, billing, other, _, _) = access_setup().await;
+    // The agent gets a permanent grant while its request is pending.
+    let (_, solo) = agent_for(&api, &owner, &[&billing]).await;
+    let (_, created) =
+        request_access(&api, &solo, json!({ "project": other, "reason": "x" })).await;
+    let id = created["id"].as_str().unwrap();
+    sqlx::query("INSERT INTO agent_projects (agent_id, project_id) SELECT agent_id, project_id FROM access_requests WHERE id = $1")
+        .bind(id)
+        .execute(&api.db)
+        .await
+        .unwrap();
+    let (s, _) = api
+        .call(
+            "POST",
+            &format!("/v1/access-requests/{id}/approve"),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, v) = api
+        .call(
+            "GET",
+            &format!("/v1/agent/access-requests/{id}"),
+            Some(&solo),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(v["status"], "approved");
+    assert_eq!(v["granted_until"], Value::Null, "permanent");
+    let (_, me) = api
+        .call("GET", "/v1/agent/me", Some(&solo), Value::Null)
+        .await;
+    assert!(
+        me["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["expires_at"].is_null())
+    );
+}
+
+#[tokio::test]
+async fn access_request_deny_and_expiry() {
+    let (api, owner, _, other, _, token) = access_setup().await;
+    let (_, created) = request_access(
+        &api,
+        &token,
+        json!({ "project": other, "reason": "please" }),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    let (s, _) = api
+        .call(
+            "POST",
+            &format!("/v1/access-requests/{id}/deny"),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, v) = api
+        .call(
+            "GET",
+            &format!("/v1/agent/access-requests/{id}"),
+            Some(&token),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(v["status"], "denied");
+    assert_eq!(v["granted_until"], Value::Null);
+    let (s, _) = api
+        .call(
+            "POST",
+            &format!("/v1/access-requests/{id}/approve"),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "denied cannot be approved");
+    let (s, _) = api
+        .call(
+            "POST",
+            "/v1/agent/resolve",
+            Some(&token),
+            json!({ "project": other }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (_, denied) = api
+        .call(
+            "GET",
+            "/v1/access-requests?status=denied",
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(denied.as_array().unwrap().len(), 1);
+
+    // Expiry: the owner did not answer within 600 s.
+    let (_, created) = request_access(
+        &api,
+        &token,
+        json!({ "project": other, "reason": "please" }),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    sqlx::query("UPDATE access_requests SET expires_at = $1 WHERE id = $2")
+        .bind(darkey_api::util::now() - 1)
+        .bind(&id)
+        .execute(&api.db)
+        .await
+        .unwrap();
+    let (_, v) = api
+        .call(
+            "GET",
+            &format!("/v1/agent/access-requests/{id}"),
+            Some(&token),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(v["status"], "expired");
+    let (_, pending) = api
+        .call(
+            "GET",
+            "/v1/access-requests?status=pending",
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(pending, json!([]));
+    let (s, _) = api
+        .call(
+            "POST",
+            &format!("/v1/access-requests/{id}/approve"),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "expired cannot be approved");
+    let (s, _) = api
+        .call(
+            "POST",
+            "/v1/agent/resolve",
+            Some(&token),
+            json!({ "project": other }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (_, log) = api
+        .call("GET", "/v1/audit", Some(&owner), Value::Null)
+        .await;
+    assert!(log.to_string().contains("access.deny"));
+    let (s, _) = api
+        .call(
+            "POST",
+            "/v1/access-requests/nope/approve",
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = api
+        .call(
+            "GET",
+            "/v1/access-requests?status=weird",
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn access_request_validation_and_limits() {
+    let (api, owner, billing, other, _, token) = access_setup().await;
+    let ok_reason = "r".repeat(500);
+    for (body, want) in [
+        (
+            json!({ "project": billing, "reason": "x" }),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({ "project": "nope", "reason": "x" }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({ "project": other, "reason": "   " }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "project": other, "reason": format!("{ok_reason}x") }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "project": other, "reason": "a\u{7}b" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "project": other, "reason": "a\rb" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "project": other, "reason": "x", "ttl_secs": 59 }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "project": other, "reason": "x", "ttl_secs": 86401 }),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (s, _) = request_access(&api, &token, body.clone()).await;
+        assert_eq!(s, want, "{body}");
+    }
+    let (s, c) = request_access(
+        &api,
+        &token,
+        json!({ "project": other, "reason": ok_reason }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "500 characters and default ttl");
+    let (_, list) = api
+        .call(
+            "GET",
+            "/v1/access-requests?status=pending",
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(list[0]["ttl_secs"], 3600);
+    let (s, _) = request_access(&api, &token, json!({ "project": other, "reason": "dup" })).await;
+    assert_eq!(s, StatusCode::CONFLICT, "one pending request per project");
+
+    // Another agent cannot read it.
+    let (_, intruder) = agent_for(&api, &owner, &[&billing]).await;
+    let (s, _) = api
+        .call(
+            "GET",
+            &format!("/v1/agent/access-requests/{}", c["id"].as_str().unwrap()),
+            Some(&intruder),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // At most 3 pending per agent.
+    for name in ["p2", "p3", "p4"] {
+        let (_, p) = api
+            .call(
+                "POST",
+                "/v1/projects",
+                Some(&owner),
+                json!({ "name": name }),
+            )
+            .await;
+        let (s, h, body) = api
+            .call_from(
+                None,
+                "POST",
+                "/v1/agent/access-requests",
+                Some(&token),
+                json!({ "project": p["id"], "reason": "x" }),
+            )
+            .await;
+        if name == "p4" {
+            assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+            let retry: i64 = h["retry-after"].to_str().unwrap().parse().unwrap();
+            assert!((1..=600).contains(&retry));
+            assert_eq!(body["retry_after"], retry);
+        } else {
+            assert_eq!(s, StatusCode::ACCEPTED);
+        }
+    }
+    // The other agent has its own quota.
+    let (s, _) = request_access(&api, &intruder, json!({ "project": other, "reason": "x" })).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+
+    // Revoked agents cannot request; their pending requests leave the owner's queue and
+    // cannot be approved.
+    let (_, agents) = api
+        .call("GET", "/v1/agents", Some(&owner), Value::Null)
+        .await;
+    let first = agents[0]["id"].as_str().unwrap();
+    api.call(
+        "DELETE",
+        &format!("/v1/agents/{first}"),
+        Some(&owner),
+        Value::Null,
+    )
+    .await;
+    let (s, _) = request_access(&api, &token, json!({ "project": other, "reason": "x" })).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (_, pending) = api
+        .call(
+            "GET",
+            "/v1/access-requests?status=pending",
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(pending.as_array().unwrap().len(), 1);
+    let (s, _) = api
+        .call(
+            "POST",
+            &format!("/v1/access-requests/{}/approve", c["id"].as_str().unwrap()),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
 }
