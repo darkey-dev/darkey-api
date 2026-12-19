@@ -26,6 +26,8 @@ pub struct AuditEntry {
     project_id: Option<String>,
     secret_name: Option<String>,
     allowed: bool,
+    /// Extra context, such as `ttl_secs=86400` on `access.approve`.
+    detail: Option<String>,
 }
 
 type AuditRow = (
@@ -36,6 +38,7 @@ type AuditRow = (
     Option<String>,
     Option<String>,
     i64,
+    Option<String>,
 );
 
 pub async fn list(
@@ -46,7 +49,7 @@ pub async fn list(
     // `allowed` is BOOLEAN on Postgres and INTEGER on SQLite; the CASE yields an integer on both.
     let rows: Vec<AuditRow> = sqlx::query_as(
         "SELECT id, at, actor, action, project_id, secret_name,
-                CASE WHEN allowed THEN 1 ELSE 0 END AS allowed
+                CASE WHEN allowed THEN 1 ELSE 0 END AS allowed, detail
          FROM audit WHERE id < $1 ORDER BY id DESC LIMIT $2",
     )
     .bind(q.before_id.unwrap_or(i64::MAX))
@@ -56,7 +59,7 @@ pub async fn list(
     Ok(Json(
         rows.into_iter()
             .map(
-                |(id, at, actor, action, project_id, secret_name, allowed)| AuditEntry {
+                |(id, at, actor, action, project_id, secret_name, allowed, detail)| AuditEntry {
                     id,
                     at,
                     actor,
@@ -64,6 +67,7 @@ pub async fn list(
                     project_id,
                     secret_name,
                     allowed: allowed != 0,
+                    detail,
                 },
             )
             .collect(),

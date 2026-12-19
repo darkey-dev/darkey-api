@@ -18,8 +18,21 @@ pub async fn audit(
     secret_name: Option<&str>,
     allowed: bool,
 ) -> Result<(), sqlx::Error> {
+    audit_detail(db, actor, action, project_id, secret_name, allowed, None).await
+}
+
+/// [`audit`] with extra context, such as the duration of an approved access. Never a value.
+pub async fn audit_detail(
+    db: &Db,
+    actor: &str,
+    action: &str,
+    project_id: Option<&str>,
+    secret_name: Option<&str>,
+    allowed: bool,
+    detail: Option<&str>,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO audit (at, actor, action, project_id, secret_name, allowed) VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO audit (at, actor, action, project_id, secret_name, allowed, detail) VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(now())
     .bind(actor)
@@ -27,6 +40,7 @@ pub async fn audit(
     .bind(project_id)
     .bind(secret_name)
     .bind(allowed)
+    .bind(detail)
     .execute(db)
     .await
     .map(|_| ())

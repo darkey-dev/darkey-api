@@ -66,10 +66,10 @@ La spec complète (routes, authentification, corps, codes d'erreur) est dans [`o
 | DELETE | `/v1/agents/{id}` | propriétaire | Révoque |
 | POST | `/v1/agent/resolve` | agent | `{project, names?}` → `{secrets, files}`, pour la CLI qui les injecte ; sans le projet entier, seulement les clés accordées |
 | GET | `/v1/agent/me` | agent | L'agent, ses projets (`projects`) et les clés accordées une à une (`secrets`), avec échéances, jamais de valeur |
-| POST | `/v1/agent/access-requests` | agent | `{project, secret, reason, ttl_secs?}` → `202 {id, status, expires_at}` |
+| POST | `/v1/agent/access-requests` | agent | `{project, secret?, reason, ttl_secs?}` → `202 {id, status, expires_at}` ; sans `secret` : le projet entier |
 | GET | `/v1/agent/access-requests/{id}` | agent | `{id, status, project_id, secret, granted_until}` ; seul l'agent demandeur peut la lire |
 | GET | `/v1/access-requests` | propriétaire | `?status=pending` : demandes en attente, les plus anciennes d'abord |
-| POST | `/v1/access-requests/{id}/approve` | propriétaire | Ouvre la clé demandée, et elle seule, pour `ttl_secs` |
+| POST | `/v1/access-requests/{id}/approve` | propriétaire | `{ttl_secs?}` (1 h à 90 j) → ouvre la clé demandée et elle seule, ou le projet entier, pour la durée choisie → `{id, status, granted_ttl_secs, granted_until}` |
 | POST | `/v1/access-requests/{id}/deny` | propriétaire | Refuse |
 | GET | `/v1/audit` | propriétaire | `?limit=&before_id=` |
 
@@ -84,17 +84,17 @@ Un secret est soit un texte (`kind: "text"`, par défaut), soit un fichier (`kin
 
 ### Demandes d'accès
 
-Un agent peut demander l'accès à **une clé** (un secret) d'un projet qui ne lui est pas ouvert, avec une justification. Le propriétaire répond Oui ou Non, en général depuis la popup de l'app desktop. Un « oui » ouvre cette clé seule, pour une durée limitée, jamais le reste du projet.
+Un agent peut demander l'accès à **une clé** (un secret) d'un projet qui ne lui est pas ouvert, ou, si sa tâche en a vraiment besoin, au **projet entier**, avec une justification. Le propriétaire répond Oui ou Non, en général depuis la popup de l'app desktop, et **choisit la durée**. Un « oui » ouvre ce qui est demandé, pas plus : la clé seule, ou toutes les clés du projet, toujours pour une durée limitée.
 
-1. L'agent envoie `POST /v1/agent/access-requests` avec `{"project": "<id ou nom>", "secret": "STRIPE_KEY", "reason": "…", "ttl_secs": 3600}`. La raison fait de 1 à 500 caractères après suppression des espaces autour, sans caractère de contrôle autre que le saut de ligne et la tabulation. `ttl_secs` (durée de l'accès s'il est accordé) va de 60 à 86 400, 3 600 par défaut. Réponse `202`. Projet ou clé inconnus : `404`. L'agent lit déjà cette clé (projet entier, ou accès encore valide à la clé), ou une demande est déjà en attente pour elle : `409`. Plus de 3 demandes en attente pour cet agent : `429` avec `Retry-After`. Un agent révoqué ou expiré reçoit `401`.
-2. Le propriétaire voit la demande dans `GET /v1/access-requests?status=pending` (nom de l'agent, du projet, de la clé `secret_name`, raison, durée, échéance). Il a 10 minutes pour répondre ; ensuite la demande passe à `expired`. La raison est écrite par l'agent : à afficher en texte brut.
-3. `approve` ouvre la clé à l'agent jusqu'à maintenant + `ttl_secs` (table `agent_secret_grants` ; un accès plus long à la même clé n'est pas raccourci). `deny` refuse. Une demande qui n'est plus en attente, ou dont la clé a été supprimée, répond `409`.
-4. L'agent suit l'état avec `GET /v1/agent/access-requests/{id}` (`pending`, `approved`, `denied` ou `expired`, `secret` et `granted_until`).
-5. `POST /v1/agent/resolve` sur ce projet renvoie alors les seules clés accordées (filtrées par `names` si présent) ; une autre clé du projet reste absente, et la demander est journalisé comme refusé. Sans aucune clé accordée valide : `403`.
+1. L'agent envoie `POST /v1/agent/access-requests` avec `{"project": "<id ou nom>", "secret": "STRIPE_KEY", "reason": "…", "ttl_secs": 3600}`. Sans `secret` (absent ou `null`), la demande porte sur le projet entier. La raison fait de 1 à 500 caractères après suppression des espaces autour, sans caractère de contrôle autre que le saut de ligne et la tabulation. `ttl_secs` est la durée que l'agent **propose**, de 60 s à 90 jours (7 776 000), 3 600 par défaut. Réponse `202`. Projet ou clé inconnus : `404`. `secret` vide : `400`. L'agent a déjà le projet entier, ou (demande de clé) un accès encore valide à cette clé, ou la même demande (même projet, même clé ou projet entier) est déjà en attente : `409`. Plus de 3 demandes en attente pour cet agent : `429` avec `Retry-After`. Un agent révoqué ou expiré reçoit `401`.
+2. Le propriétaire voit la demande dans `GET /v1/access-requests?status=pending` (nom de l'agent, du projet, de la clé `secret_name` ou `null` pour le projet entier, raison, durée proposée `ttl_secs`, échéance). Il a 10 minutes pour répondre ; ensuite la demande passe à `expired`. La raison est écrite par l'agent : à afficher en texte brut.
+3. `approve` accepte un corps facultatif `{"ttl_secs": N}` : la durée choisie par le propriétaire, de 3 600 (1 h) à 7 776 000 (90 jours) ; sans corps, la durée proposée par l'agent. Une demande de clé ouvre cette clé seule jusqu'à maintenant + durée (table `agent_secret_grants`). Une demande de projet entier ouvre tout le projet jusqu'à maintenant + durée (ligne `agent_projects` avec `expires_at`, jamais permanente). Un accès plus long n'est pas raccourci, et un accès permanent au projet reste permanent. La durée accordée est enregistrée sur la demande (`granted_ttl_secs`) et dans le journal. Réponse `{id, status: "approved", granted_ttl_secs, granted_until}`. Durée hors bornes : `400`. `deny` refuse. Une demande qui n'est plus en attente, ou dont la clé a été supprimée, répond `409`.
+4. L'agent suit l'état avec `GET /v1/agent/access-requests/{id}` (`pending`, `approved`, `denied` ou `expired`, `secret` et `granted_until`, la fin réelle de l'accès accordé).
+5. `POST /v1/agent/resolve` sur ce projet renvoie alors toutes les clés (projet entier), ou les seules clés accordées (filtrées par `names` si présent) ; une autre clé du projet reste absente, et la demander est journalisé comme refusé. Sans accès valide : `403`.
 
-Supprimer la clé ou le projet supprime l'accès accordé ; une demande en attente pour une clé supprimée passe à `expired`. Les demandes d'avant ce fonctionnement (projet entier, sans clé) encore en attente sont passées à `expired` par la migration 0005.
+Supprimer la clé ou le projet supprime l'accès accordé ; une demande en attente pour une clé supprimée passe à `expired`. Les demandes d'avant les clés une à une (projet entier, sans clé) encore en attente ont été passées à `expired` par la migration 0005.
 
-Journal d'audit : `access.request`, `access.approve`, `access.deny` (avec le nom de la clé). Les accès temporaires expirés ne comptent plus pour `/v1/agent/resolve`, `/v1/agent/me` ni `GET /v1/agents`.
+Journal d'audit : `access.request`, `access.approve`, `access.deny` (avec le nom de la clé, vide pour le projet entier) ; `access.approve` note la durée accordée dans `detail` (`ttl_secs=86400`). Les accès temporaires expirés ne comptent plus pour `/v1/agent/resolve`, `/v1/agent/me` ni `GET /v1/agents`.
 
 ## Tests
 

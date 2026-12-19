@@ -1,8 +1,10 @@
 //! Access requests: an agent asks for one secret of a project it may not use (or no longer may),
-//! with a reason; the owner approves or denies it, typically from the desktop app's popup. An
-//! approval grants that secret alone, for a limited time, never the whole project.
+//! or for the whole project, with a reason; the owner approves or denies it, typically from the
+//! desktop app's popup, and chooses how long the access lasts. An approval grants what was asked
+//! and nothing more, always for a limited time.
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -11,24 +13,28 @@ use crate::auth::{Agent, Owner};
 use crate::db::Db;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::util::{audit, now};
+use crate::util::{audit, audit_detail, now};
 
 /// How long a request waits for the owner before it reads as `expired`.
 pub const PENDING_TTL_SECS: i64 = 600;
 pub const MAX_PENDING_PER_AGENT: i64 = 3;
 const MAX_REASON_LEN: usize = 500;
 const DEFAULT_GRANT_SECS: i64 = 3600;
+/// Bounds of the duration an agent may suggest.
 const MIN_GRANT_SECS: i64 = 60;
-const MAX_GRANT_SECS: i64 = 86_400;
+pub const MAX_GRANT_SECS: i64 = 90 * 86_400;
+/// Bounds of the duration the owner may choose when approving.
+const MIN_APPROVED_SECS: i64 = 3600;
 
 #[derive(Deserialize)]
 pub struct CreateRequest {
     /// Project id or name.
     project: String,
-    /// The secret's name: an approval grants this secret only.
-    secret: String,
+    /// The secret's name: an approval grants this secret only. Absent or `null`: the whole
+    /// project.
+    secret: Option<String>,
     reason: String,
-    /// How long access lasts once approved.
+    /// How long the agent suggests access should last; the owner chooses when approving.
     ttl_secs: Option<i64>,
 }
 
@@ -44,9 +50,10 @@ pub struct AgentView {
     id: String,
     status: String,
     project_id: String,
-    /// `None` for requests made before per-secret grants.
+    /// `None` when the request is for the whole project.
     secret: Option<String>,
-    /// When the access granted by an approval ends; `None` while not approved.
+    /// When the access granted by an approval ends; `None` while not approved, or when the agent
+    /// has permanent access to the project anyway.
     granted_until: Option<i64>,
 }
 
@@ -65,6 +72,8 @@ pub struct OwnerView {
     secret_name: Option<String>,
     reason: String,
     ttl_secs: i64,
+    /// The duration the owner chose, once approved.
+    granted_ttl_secs: Option<i64>,
     status: String,
     created_at: i64,
     expires_at: i64,
@@ -118,22 +127,32 @@ pub async fn create(
     .fetch_optional(&state.db)
     .await?;
     let (project_id,) = project.ok_or(ApiError::NotFound)?;
-    let secret = req.secret.trim();
-    let exists: Option<(String,)> =
-        sqlx::query_as("SELECT name FROM secrets WHERE project_id = $1 AND name = $2")
-            .bind(&project_id)
-            .bind(secret)
-            .fetch_optional(&state.db)
-            .await?;
-    let (secret,) = exists.ok_or(ApiError::NotFound)?;
+    let secret = match req.secret.as_deref().map(str::trim) {
+        None => None,
+        Some("") => {
+            return Err(ApiError::BadRequest(
+                "secret must be a name, or absent to ask for the whole project".into(),
+            ));
+        }
+        Some(name) => {
+            let exists: Option<(String,)> =
+                sqlx::query_as("SELECT name FROM secrets WHERE project_id = $1 AND name = $2")
+                    .bind(&project_id)
+                    .bind(name)
+                    .fetch_optional(&state.db)
+                    .await?;
+            Some(exists.ok_or(ApiError::NotFound)?.0)
+        }
+    };
     if agent.projects.contains(&project_id) {
         return Err(ApiError::Conflict(
             "the agent already has access to this project".into(),
         ));
     }
-    if granted_secrets(&state.db, &agent.id, &project_id)
-        .await?
-        .contains(&secret)
+    if let Some(name) = &secret
+        && granted_secrets(&state.db, &agent.id, &project_id)
+            .await?
+            .contains(name)
     {
         return Err(ApiError::Conflict(
             "the agent already has access to this secret".into(),
@@ -150,11 +169,13 @@ pub async fn create(
     .await?;
     if pending
         .iter()
-        .any(|(p, s, _)| *p == project_id && s.as_deref() == Some(secret.as_str()))
+        .any(|(p, s, _)| *p == project_id && *s == secret)
     {
-        return Err(ApiError::Conflict(
-            "a request for this secret is already pending".into(),
-        ));
+        return Err(ApiError::Conflict(if secret.is_some() {
+            "a request for this secret is already pending".into()
+        } else {
+            "a request for this project is already pending".into()
+        }));
     }
     if pending.len() as i64 >= MAX_PENDING_PER_AGENT {
         let t = now();
@@ -186,7 +207,7 @@ pub async fn create(
         &format!("agent:{}", agent.id),
         "access.request",
         Some(&project_id),
-        Some(&secret),
+        secret.as_deref(),
         true,
     )
     .await?;
@@ -206,6 +227,7 @@ struct RequestRow {
     project_id: String,
     secret: Option<String>,
     ttl_secs: i64,
+    granted_ttl_secs: Option<i64>,
     decided_at: Option<i64>,
 }
 
@@ -217,7 +239,8 @@ pub async fn get_for_agent(
 ) -> ApiResult<Json<AgentView>> {
     expire_stale(&state.db).await?;
     let row: Option<RequestRow> = sqlx::query_as(
-        "SELECT status, project_id, secret_name AS secret, ttl_secs, decided_at FROM access_requests
+        "SELECT status, project_id, secret_name AS secret, ttl_secs, granted_ttl_secs, decided_at
+         FROM access_requests
          WHERE id = $1 AND agent_id = $2",
     )
     .bind(&id)
@@ -229,10 +252,11 @@ pub async fn get_for_agent(
         project_id,
         secret,
         ttl_secs,
+        granted_ttl_secs,
         decided_at,
     } = row.ok_or(ApiError::NotFound)?;
     let granted_until = if status == "approved" {
-        // A later approval for the same secret may have extended the grant.
+        // A later approval for the same secret or project may have extended the grant.
         let grant: Option<(Option<i64>,)> =
             match &secret {
                 Some(name) => {
@@ -256,7 +280,7 @@ pub async fn get_for_agent(
             };
         match grant {
             Some((until,)) => until,
-            None => decided_at.map(|d| d + ttl_secs),
+            None => decided_at.map(|d| d + granted_ttl_secs.unwrap_or(ttl_secs)),
         }
     } else {
         None
@@ -286,7 +310,8 @@ pub async fn list(
     expire_stale(&state.db).await?;
     let rows: Vec<OwnerView> = sqlx::query_as(
         "SELECT r.id, r.agent_id, a.name AS agent_name, r.project_id, p.name AS project_name,
-                r.secret_name, r.reason, r.ttl_secs, r.status, r.created_at, r.expires_at
+                r.secret_name, r.reason, r.ttl_secs, r.granted_ttl_secs, r.status, r.created_at,
+                r.expires_at
          FROM access_requests r
          JOIN agents a ON a.id = r.agent_id
          JOIN projects p ON p.id = r.project_id
@@ -306,6 +331,24 @@ pub async fn list(
 struct Decided {
     project_id: String,
     secret_name: Option<String>,
+    /// On approval: the duration granted, and when the access now ends (`None`: permanent).
+    granted: Option<(i64, Option<i64>)>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ApproveBody {
+    /// The duration the owner chose; defaults to the one the agent suggested.
+    ttl_secs: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct Approved {
+    id: String,
+    status: &'static str,
+    granted_ttl_secs: i64,
+    /// `None` when the agent has permanent access to the project anyway.
+    granted_until: Option<i64>,
 }
 
 /// Secrets of `project_id` that `agent_id` may resolve through a per-secret grant, now.
@@ -323,8 +366,9 @@ pub async fn granted_secrets(db: &Db, agent_id: &str, project_id: &str) -> ApiRe
 }
 
 /// Moves a pending request to `status` in one transaction; on approval, also grants the one
-/// secret it names.
-async fn decide(state: &AppState, id: &str, approve: bool) -> ApiResult<Decided> {
+/// secret it names, or the whole project when it names none, for `ttl` (the owner's choice) or
+/// else the duration the agent suggested.
+async fn decide(state: &AppState, id: &str, approve: bool, ttl: Option<i64>) -> ApiResult<Decided> {
     expire_stale(&state.db).await?;
     let t = now();
     let mut tx = state.db.begin().await?;
@@ -346,12 +390,7 @@ async fn decide(state: &AppState, id: &str, approve: bool) -> ApiResult<Decided>
     if approve && agent_active == 0 {
         return Err(ApiError::Conflict("the agent is revoked or expired".into()));
     }
-    if approve {
-        let Some(secret) = &secret_name else {
-            return Err(ApiError::Conflict(
-                "the request names no secret, ask again".into(),
-            ));
-        };
+    if let (true, Some(secret)) = (approve, &secret_name) {
         let exists: Option<(String,)> =
             sqlx::query_as("SELECT name FROM secrets WHERE project_id = $1 AND name = $2")
                 .bind(&project_id)
@@ -377,48 +416,133 @@ async fn decide(state: &AppState, id: &str, approve: bool) -> ApiResult<Decided>
             "the request is no longer pending".into(),
         ));
     }
-    if let (true, Some(secret)) = (approve, &secret_name) {
-        // The secret alone, never the project. A longer grant is not shortened.
-        sqlx::query(
-            "INSERT INTO agent_secret_grants (agent_id, project_id, secret_name, expires_at)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (agent_id, project_id, secret_name) DO UPDATE SET expires_at = CASE
-                 WHEN agent_secret_grants.expires_at > excluded.expires_at
-                 THEN agent_secret_grants.expires_at ELSE excluded.expires_at END",
-        )
-        .bind(&agent_id)
-        .bind(&project_id)
-        .bind(secret)
-        .bind(t + ttl_secs)
-        .execute(&mut *tx)
-        .await?;
+    let ttl = ttl.unwrap_or(ttl_secs);
+    let mut granted = None;
+    if approve {
+        sqlx::query("UPDATE access_requests SET granted_ttl_secs = $1 WHERE id = $2")
+            .bind(ttl)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        granted = Some((
+            ttl,
+            grant(
+                &mut tx,
+                &agent_id,
+                &project_id,
+                secret_name.as_deref(),
+                t + ttl,
+            )
+            .await?,
+        ));
     }
     tx.commit().await?;
     Ok(Decided {
         project_id,
         secret_name,
+        granted,
     })
 }
 
+/// Opens `secret` of `project_id` to the agent until `until`, or the whole project when `secret`
+/// is `None`. A longer grant is not shortened, and permanent project access stays permanent.
+/// Returns when the access now ends (`None`: permanent).
+async fn grant(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    agent_id: &str,
+    project_id: &str,
+    secret: Option<&str>,
+    until: i64,
+) -> ApiResult<Option<i64>> {
+    let Some(secret) = secret else {
+        sqlx::query(
+            "INSERT INTO agent_projects (agent_id, project_id, expires_at) VALUES ($1, $2, $3)
+             ON CONFLICT (agent_id, project_id) DO UPDATE SET expires_at = CASE
+                 WHEN agent_projects.expires_at IS NULL THEN NULL
+                 WHEN agent_projects.expires_at > excluded.expires_at
+                 THEN agent_projects.expires_at ELSE excluded.expires_at END",
+        )
+        .bind(agent_id)
+        .bind(project_id)
+        .bind(until)
+        .execute(&mut **tx)
+        .await?;
+        let (until,): (Option<i64>,) = sqlx::query_as(
+            "SELECT expires_at FROM agent_projects WHERE agent_id = $1 AND project_id = $2",
+        )
+        .bind(agent_id)
+        .bind(project_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        return Ok(until);
+    };
+    sqlx::query(
+        "INSERT INTO agent_secret_grants (agent_id, project_id, secret_name, expires_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (agent_id, project_id, secret_name) DO UPDATE SET expires_at = CASE
+             WHEN agent_secret_grants.expires_at > excluded.expires_at
+             THEN agent_secret_grants.expires_at ELSE excluded.expires_at END",
+    )
+    .bind(agent_id)
+    .bind(project_id)
+    .bind(secret)
+    .bind(until)
+    .execute(&mut **tx)
+    .await?;
+    let (until,): (i64,) = sqlx::query_as(
+        "SELECT expires_at FROM agent_secret_grants
+         WHERE agent_id = $1 AND project_id = $2 AND secret_name = $3",
+    )
+    .bind(agent_id)
+    .bind(project_id)
+    .bind(secret)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(Some(until))
+}
+
+/// The body is optional: `{ "ttl_secs": N }`, 1 h to 90 days, overrides the agent's suggestion.
 pub async fn approve(
     _: Owner,
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> ApiResult<()> {
+    body: Bytes,
+) -> ApiResult<Json<Approved>> {
+    let ApproveBody { ttl_secs } = if body.iter().all(u8::is_ascii_whitespace) {
+        ApproveBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| ApiError::BadRequest("expected { \"ttl_secs\": <seconds> }".into()))?
+    };
+    if let Some(ttl) = ttl_secs
+        && !(MIN_APPROVED_SECS..=MAX_GRANT_SECS).contains(&ttl)
+    {
+        return Err(ApiError::BadRequest(format!(
+            "ttl_secs must be between {MIN_APPROVED_SECS} and {MAX_GRANT_SECS}"
+        )));
+    }
     let Decided {
         project_id,
         secret_name,
-    } = decide(&state, &id, true).await?;
-    audit(
+        granted,
+    } = decide(&state, &id, true, ttl_secs).await?;
+    let (granted_ttl_secs, granted_until) = granted.expect("approval grants");
+    audit_detail(
         &state.db,
         "owner",
         "access.approve",
         Some(&project_id),
         secret_name.as_deref(),
         true,
+        Some(&format!("ttl_secs={granted_ttl_secs}")),
     )
     .await?;
-    Ok(())
+    Ok(Json(Approved {
+        id,
+        status: "approved",
+        granted_ttl_secs,
+        granted_until,
+    }))
 }
 
 pub async fn deny(
@@ -429,7 +553,8 @@ pub async fn deny(
     let Decided {
         project_id,
         secret_name,
-    } = decide(&state, &id, false).await?;
+        ..
+    } = decide(&state, &id, false, None).await?;
     audit(
         &state.db,
         "owner",

@@ -884,6 +884,28 @@ async fn decide(api: &Api, owner: &str, id: &str, verb: &str) -> StatusCode {
     .0
 }
 
+async fn approve_with(api: &Api, owner: &str, id: &str, body: Value) -> (StatusCode, Value) {
+    api.call(
+        "POST",
+        &format!("/v1/access-requests/{id}/approve"),
+        Some(owner),
+        body,
+    )
+    .await
+}
+
+async fn granted_until(api: &Api, token: &str, id: &str) -> Value {
+    api.call(
+        "GET",
+        &format!("/v1/agent/access-requests/{id}"),
+        Some(token),
+        Value::Null,
+    )
+    .await
+    .1["granted_until"]
+        .clone()
+}
+
 async fn resolve(api: &Api, token: &str, body: Value) -> (StatusCode, Value) {
     api.call("POST", "/v1/agent/resolve", Some(token), body)
         .await
@@ -1214,37 +1236,249 @@ async fn secret_grants_extend_and_go_with_the_secret() {
 }
 
 #[tokio::test]
-async fn legacy_project_requests_cannot_be_approved() {
+async fn whole_project_request_grants_the_project_for_a_time() {
     let (api, owner, _, other, agent_id, token) = access_setup().await;
-    // A request made before per-secret grants: no secret named.
-    let t = darkey_api::util::now();
-    sqlx::query(
-        "INSERT INTO access_requests (id, agent_id, project_id, reason, ttl_secs, status, created_at, expires_at)
-         VALUES ('old', $1, $2, 'x', 3600, 'pending', $3, $4)",
+    let (s, c) = request_access(
+        &api,
+        &token,
+        json!({ "project": "other", "secret": null, "reason": "set up CI", "ttl_secs": 7200 }),
     )
-    .bind(&agent_id)
-    .bind(&other)
-    .bind(t)
-    .bind(t + 600)
-    .execute(&api.db)
-    .await
-    .unwrap();
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let id = c["id"].as_str().unwrap().to_owned();
+    let (s, _) = request_access(&api, &token, json!({ "project": other, "reason": "again" })).await;
+    assert_eq!(s, StatusCode::CONFLICT, "one pending request per project");
+    let (s, _) = request_access(
+        &api,
+        &token,
+        json!({ "project": other, "secret": "OTHER_KEY", "reason": "a key" }),
+    )
+    .await;
     assert_eq!(
-        decide(&api, &owner, "old", "approve").await,
-        StatusCode::CONFLICT
+        s,
+        StatusCode::ACCEPTED,
+        "a key request is a different request"
     );
+
+    let (_, pending) = api
+        .call(
+            "GET",
+            "/v1/access-requests?status=pending",
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    let p = pending
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id.as_str())
+        .unwrap();
+    assert_eq!(p["secret_name"], Value::Null);
+    assert_eq!(p["ttl_secs"], 7200);
+    assert_eq!(p["granted_ttl_secs"], Value::Null);
     let (_, v) = api
         .call(
             "GET",
-            "/v1/agent/access-requests/old",
+            &format!("/v1/agent/access-requests/{id}"),
             Some(&token),
             Value::Null,
         )
         .await;
-    assert_eq!(v["secret"], Value::Null);
-    assert_eq!(decide(&api, &owner, "old", "deny").await, StatusCode::OK);
+    assert_eq!(
+        v,
+        json!({ "id": id, "status": "pending", "project_id": other, "secret": null, "granted_until": null })
+    );
+
+    // Without a body, the agent's suggestion is granted.
+    let (s, a) = approve_with(&api, &owner, &id, Value::Null).await;
+    assert_eq!(s, StatusCode::OK);
+    let t = darkey_api::util::now();
+    let until = a["granted_until"].as_i64().unwrap();
+    assert!((t + 7195..=t + 7200).contains(&until), "{until} vs {t}");
+    assert_eq!(
+        a,
+        json!({ "id": id, "status": "approved", "granted_ttl_secs": 7200, "granted_until": until })
+    );
+    assert_eq!(granted_until(&api, &token, &id).await, until);
+
+    // Every secret of the project, files included.
+    let (s, r) = resolve(&api, &token, json!({ "project": other })).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        r,
+        json!({ "secrets": { "OTHER_KEY": "o_secret", "OTHER_TWO": "o_two" }, "files": {} })
+    );
+    let (_, me) = api
+        .call("GET", "/v1/agent/me", Some(&token), Value::Null)
+        .await;
+    assert_eq!(
+        me["projects"][1],
+        json!({ "id": other, "name": "other", "expires_at": until })
+    );
+    let (_, agents) = api
+        .call("GET", "/v1/agents", Some(&owner), Value::Null)
+        .await;
+    assert!(
+        agents[0]["grants"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({ "project_id": other, "expires_at": until }))
+    );
+    let (s, _) = request_access(&api, &token, json!({ "project": other, "reason": "more" })).await;
+    assert_eq!(s, StatusCode::CONFLICT, "already has the whole project");
+
+    let (g,): (Option<i64>,) =
+        sqlx::query_as("SELECT granted_ttl_secs FROM access_requests WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&api.db)
+            .await
+            .unwrap();
+    assert_eq!(g, Some(7200));
+
+    // It runs out.
+    sqlx::query("UPDATE agent_projects SET expires_at = $1 WHERE project_id = $2")
+        .bind(darkey_api::util::now() - 1)
+        .bind(&other)
+        .execute(&api.db)
+        .await
+        .unwrap();
     let (s, _) = resolve(&api, &token, json!({ "project": other })).await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "expired project grant no longer resolves"
+    );
+    let (_, agents) = api
+        .call("GET", "/v1/agents", Some(&owner), Value::Null)
+        .await;
+    assert_eq!(
+        agents[0]["grants"].as_array().unwrap().len(),
+        1,
+        "expired project grant hidden"
+    );
+
+    let (_, log) = api
+        .call("GET", "/v1/audit", Some(&owner), Value::Null)
+        .await;
+    assert!(
+        log.as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["action"] == "access.approve"
+                && e["project_id"] == other.as_str()
+                && e["secret_name"] == Value::Null
+                && e["detail"] == "ttl_secs=7200")
+    );
+    let _ = agent_id;
+}
+
+#[tokio::test]
+async fn owner_chooses_the_duration() {
+    let (api, owner, billing, other, agent_id, token) = access_setup().await;
+    let (_, c) = request_access(
+        &api,
+        &token,
+        json!({ "project": other, "reason": "x", "ttl_secs": 60 }),
+    )
+    .await;
+    let id = c["id"].as_str().unwrap().to_owned();
+    for (body, want) in [
+        (json!({ "ttl_secs": 3599 }), StatusCode::BAD_REQUEST),
+        (json!({ "ttl_secs": 7_776_001 }), StatusCode::BAD_REQUEST),
+        (json!({ "ttl_secs": "1h" }), StatusCode::BAD_REQUEST),
+        (json!({ "duration": 3600 }), StatusCode::BAD_REQUEST),
+    ] {
+        let (s, _) = approve_with(&api, &owner, &id, body.clone()).await;
+        assert_eq!(s, want, "{body}");
+    }
+    let (_, pending) = api
+        .call(
+            "GET",
+            "/v1/access-requests?status=pending",
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(pending.as_array().unwrap().len(), 1, "still pending");
+
+    // 90 days, the maximum, although the agent suggested a minute.
+    let (s, a) = approve_with(&api, &owner, &id, json!({ "ttl_secs": 7_776_000 })).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(a["granted_ttl_secs"], 7_776_000);
+    let t = darkey_api::util::now();
+    let until = a["granted_until"].as_i64().unwrap();
+    assert!((t + 7_775_995..=t + 7_776_000).contains(&until));
+    assert_eq!(granted_until(&api, &token, &id).await, until);
+    let (_, approved) = api
+        .call(
+            "GET",
+            "/v1/access-requests?status=approved",
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(approved[0]["ttl_secs"], 60);
+    assert_eq!(approved[0]["granted_ttl_secs"], 7_776_000);
+
+    // A key request: the owner's duration applies to the key alone.
+    let (_, c) = request_access(
+        &api,
+        &token,
+        json!({ "project": billing, "secret": "STRIPE_KEY", "reason": "x" }),
+    )
+    .await;
+    assert!(c["id"].is_null(), "billing is already open");
+    let (_, p3) = api
+        .call(
+            "POST",
+            "/v1/projects",
+            Some(&owner),
+            json!({ "name": "p3" }),
+        )
+        .await;
+    let p3 = p3["id"].as_str().unwrap().to_owned();
+    put_file(&api, &owner, &p3, "K", json!({ "value": "v" })).await;
+    put_file(&api, &owner, &p3, "L", json!({ "value": "w" })).await;
+    let (_, c) = request_access(
+        &api,
+        &token,
+        json!({ "project": p3, "secret": "K", "reason": "x", "ttl_secs": 600 }),
+    )
+    .await;
+    let key = c["id"].as_str().unwrap().to_owned();
+    let (s, a) = approve_with(&api, &owner, &key, json!({ "ttl_secs": 28_800 })).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(a["granted_ttl_secs"], 28_800);
+    let until = a["granted_until"].as_i64().unwrap();
+    let (_, r) = resolve(&api, &token, json!({ "project": p3 })).await;
+    assert_eq!(r["secrets"], json!({ "K": "v" }), "the key only");
+    let (_, me) = api
+        .call("GET", "/v1/agent/me", Some(&token), Value::Null)
+        .await;
+    assert_eq!(me["secrets"][0]["expires_at"], until);
+
+    // A permanent project scope is never shortened by an approval.
+    let (_, c) = request_access(&api, &token, json!({ "project": p3, "reason": "x" })).await;
+    let whole = c["id"].as_str().unwrap().to_owned();
+    sqlx::query("INSERT INTO agent_projects (agent_id, project_id) VALUES ($1, $2)")
+        .bind(&agent_id)
+        .bind(&p3)
+        .execute(&api.db)
+        .await
+        .unwrap();
+    let (s, a) = approve_with(&api, &owner, &whole, json!({ "ttl_secs": 3600 })).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(a["granted_until"], Value::Null, "permanent stays permanent");
+    let (_, me) = api
+        .call("GET", "/v1/agent/me", Some(&token), Value::Null)
+        .await;
+    assert!(
+        me["projects"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({ "id": p3, "name": "p3", "expires_at": null }))
+    );
 }
 
 #[tokio::test]
@@ -1377,15 +1611,25 @@ async fn access_request_validation_and_limits() {
             StatusCode::BAD_REQUEST,
         ),
         (
-            json!({ "project": other, "secret": "OTHER_KEY", "reason": "x", "ttl_secs": 86401 }),
+            json!({ "project": other, "secret": "OTHER_KEY", "reason": "x", "ttl_secs": 7_776_001 }),
             StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "project": other, "secret": "  ", "reason": "x" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "project": billing, "reason": "x" }),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({ "project": "nope", "reason": "x" }),
+            StatusCode::NOT_FOUND,
         ),
     ] {
         let (s, _) = request_access(&api, &token, body.clone()).await;
         assert_eq!(s, want, "{body}");
     }
-    let (s, _) = request_access(&api, &token, json!({ "project": other, "reason": "x" })).await;
-    assert!(s.is_client_error(), "the secret is required");
     let (s, c) = request_access(
         &api,
         &token,
