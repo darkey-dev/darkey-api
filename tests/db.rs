@@ -62,5 +62,5 @@ async fn postgres_migrations_are_idempotent() {
     .fetch_one(&db)
     .await
     .unwrap();
-    assert_eq!(n, 9, "eight tables plus _sqlx_migrations");
+    assert_eq!(n, 10, "nine tables plus _sqlx_migrations");
 }
